@@ -2,6 +2,7 @@ package com.example.data.repository
 
 import android.content.Context
 import android.util.Log
+import com.example.data.auth.DiscordLockAuthManager
 import com.example.data.local.AdminRoleBindingEntity
 import com.example.data.local.CardEntity
 import com.example.data.local.CardPackEntity
@@ -14,6 +15,7 @@ import com.example.data.local.NexusDao
 import com.example.data.local.NexusPreferences
 import com.example.data.local.PinnedAppEntity
 import com.example.data.local.RpCharacterEntity
+import com.example.data.local.SuiteAccountEntity
 import com.example.data.local.UserAppEntity
 import com.example.data.local.WikiArticleEntity
 import com.example.data.model.AccessTier
@@ -25,6 +27,8 @@ import com.example.data.model.DeckEntry
 import com.example.data.model.DiscordResource
 import com.example.data.model.LoginNotificationEntry
 import com.example.data.model.RpCharacter
+import com.example.data.model.SuiteAccount
+import com.example.data.model.SuiteRole
 import com.example.data.model.WikiArticle
 import com.example.data.network.GitHubStoreService
 import com.example.data.network.ImportedPackResult
@@ -78,6 +82,32 @@ class NexusRepository(
         )
     }
 
+    private val accountCodec = DiscordLockAuthManager()
+
+    val suiteAccounts: Flow<List<SuiteAccount>> = combine(
+        dao.observeSuiteAccounts(),
+        preferences.configPrefs
+    ) { entities, prefs ->
+        val mapped = entities.map { entity ->
+            val model = entity.toModel()
+            val isOwner = accountCodec.isProtectedOwnerAccount(model, prefs.ownerEmail, prefs.backupOwnerEmail)
+            if (isOwner) {
+                model.copy(
+                    role = SuiteRole.ADMINISTRATIVE,
+                    adminSubTier = AccessTier.OWNER,
+                    isProtectedOwner = true,
+                    backupOwnerEmail = prefs.backupOwnerEmail.ifBlank { model.backupOwnerEmail }
+                )
+            } else model
+        }
+        val hasOwner = mapped.any { it.isProtectedOwner }
+        if (hasOwner || prefs.ownerEmail.isBlank()) {
+            mapped
+        } else {
+            listOf(accountCodec.createSeedOwnerAccount(prefs.ownerEmail, prefs.backupOwnerEmail)) + mapped
+        }
+    }
+
     val adminRoleBindings: Flow<List<AdminRoleBinding>> = dao.observeAdminRoleBindings().map { list ->
         list.map {
             AdminRoleBinding(
@@ -98,6 +128,7 @@ class NexusRepository(
                 discordUserId = it.discordUserId,
                 email = it.email,
                 resolvedTier = it.resolvedTier,
+                eventType = it.eventType,
                 timestampLabel = it.timestampLabel,
                 discordAlertStatus = it.discordAlertStatus,
                 emailAlertStatus = it.emailAlertStatus,
@@ -248,6 +279,30 @@ class NexusRepository(
 
     suspend fun deleteAdminRoleBinding(id: String) = dao.deleteAdminRoleBinding(id)
 
+    suspend fun saveSuiteAccount(account: SuiteAccount) {
+        dao.upsertSuiteAccount(
+            SuiteAccountEntity(
+                accountId = account.accountId,
+                primaryEmail = account.primaryEmail.trim(),
+                backupOwnerEmail = account.backupOwnerEmail.trim(),
+                displayName = account.displayName.trim(),
+                role = if (account.isProtectedOwner) SuiteRole.ADMINISTRATIVE.name else account.role.name,
+                adminSubTier = if (account.isProtectedOwner) AccessTier.OWNER.name else account.adminSubTier.name,
+                isProtectedOwner = account.isProtectedOwner,
+                linkedDiscordsJson = accountCodec.serializeLinkedDiscords(account.linkedDiscords),
+                createdAt = account.createdAt,
+                lastLoginAt = account.lastLoginAt,
+                updatedAtEpochMs = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun deleteSuiteAccount(accountId: String) = dao.deleteSuiteAccount(accountId)
+
+    suspend fun saveBackupOwnerEmail(backupEmail: String) = preferences.saveBackupOwnerEmail(backupEmail)
+
+    suspend fun saveRequireVerifiedOAuth(enabled: Boolean) = preferences.saveRequireVerifiedOAuth(enabled)
+
     suspend fun recordLoginNotification(entry: LoginNotificationEntry) {
         dao.insertLoginNotification(
             LoginNotificationEntity(
@@ -256,6 +311,7 @@ class NexusRepository(
                 discordUserId = entry.discordUserId,
                 email = entry.email,
                 resolvedTier = entry.resolvedTier,
+                eventType = entry.eventType,
                 timestampLabel = entry.timestampLabel,
                 discordAlertStatus = entry.discordAlertStatus,
                 emailAlertStatus = entry.emailAlertStatus,
@@ -693,6 +749,20 @@ class NexusRepository(
         bio = bio,
         memorialFilters = parseJsonArrayString(memorialFiltersJson),
         isUserCreated = true
+    )
+
+    private fun SuiteAccountEntity.toModel() = SuiteAccount(
+        schemaVersion = SuiteAccount.SCHEMA_V1,
+        accountId = accountId,
+        primaryEmail = primaryEmail,
+        backupOwnerEmail = backupOwnerEmail,
+        displayName = displayName,
+        role = if (isProtectedOwner) SuiteRole.ADMINISTRATIVE else SuiteRole.fromRaw(role),
+        adminSubTier = if (isProtectedOwner) AccessTier.OWNER else AccessTier.fromRaw(adminSubTier),
+        isProtectedOwner = isProtectedOwner,
+        linkedDiscords = accountCodec.deserializeLinkedDiscords(linkedDiscordsJson),
+        createdAt = createdAt,
+        lastLoginAt = lastLoginAt
     )
 
     private fun DiscordResourceEntity.toModel() = DiscordResource(

@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -24,16 +27,17 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -59,20 +63,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontStyle
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.AVATAR_MEMORIAL_FILTERS_19_21
-import com.example.data.model.CardEntry
 import com.example.data.model.DeckEntry
 import com.example.data.model.RpCharacter
-import com.example.data.model.WikiArticle
+import com.example.data.model.SuiteRole
 import com.example.data.util.BigIntMath
 import com.example.data.util.JsonExportUtil
+import com.example.data.wiki.WikiFilterBucket
+import com.example.data.wiki.WorldBibleWikiParser
 import com.example.ui.DiscordBroadcastDraft
 import com.example.ui.NexusViewModel
 import com.example.ui.components.JsonExportActionRow
-import com.example.ui.components.MarkdownLiteRenderer
 import com.example.ui.components.NexusArtworkImage
 import com.example.ui.components.NexusEmptyStateCard
 import com.example.ui.components.NexusPillBadge
@@ -91,31 +94,77 @@ import com.example.ui.theme.NexusTextSecondary
 import com.example.ui.theme.NexusViolet
 import java.util.UUID
 
+/**
+ * Step 9.1 — Audience-Clean Read-Only Player Wiki Viewer + RP Personas Tab.
+ *
+ * Strictly read-only on Tab 0 (Canon Wiki): zero Create/Edit/Delete wiki controls.
+ * Loads & caches #4 LoreWeaver's canonical world_bible.json (and .md fallback) locally first.
+ * Tab 1 (RP Personas) stays intact so players can manage their personal RP character sheets.
+ */
 @Composable
 fun LoreWikiScreen(
     viewModel: NexusViewModel,
     modifier: Modifier = Modifier
 ) {
-    val articles by viewModel.wikiArticles.collectAsStateWithLifecycle()
+    val worldBible by viewModel.worldBibleSnapshot.collectAsStateWithLifecycle()
+    val wikiSyncState by viewModel.wikiSyncState.collectAsStateWithLifecycle()
+    val cachedMediaCount by viewModel.cachedWikiMediaCount.collectAsStateWithLifecycle()
+    val configPrefs by viewModel.configPrefs.collectAsStateWithLifecycle()
     val characters by viewModel.rpCharacters.collectAsStateWithLifecycle()
-    val cards by viewModel.cards.collectAsStateWithLifecycle()
     val decks by viewModel.decks.collectAsStateWithLifecycle()
+    val effectiveSuiteRole by viewModel.effectiveSuiteRole.collectAsStateWithLifecycle()
     val highlightedLoreId by viewModel.highlightedLoreId.collectAsStateWithLifecycle()
+    val canEditPersonas = effectiveSuiteRole != SuiteRole.VIEWER
 
-    var subTab by remember { mutableIntStateOf(0) } // 0 = Wiki Pages, 1 = RP Characters
+    var subTab by remember { mutableIntStateOf(0) } // 0 = Canon Wiki (Read-Only), 1 = RP Personas
+    var selectedBucket by remember { mutableStateOf(WikiFilterBucket.ALL) }
     var searchQuery by remember { mutableStateOf("") }
-    var readingArticle by remember { mutableStateOf<WikiArticle?>(null) }
-    var editingArticle by remember { mutableStateOf<WikiArticle?>(null) }
-    var showCreateArticle by remember { mutableStateOf(false) }
+    var showSyncSheet by remember { mutableStateOf(false) }
     var showCreateCharacter by remember { mutableStateOf(false) }
 
+    // Reader back-stack of canon entry IDs for smooth linked-relationship navigation
+    val readingStack = remember { mutableStateListOf<String>() }
+    val activeReadingEntry = remember(worldBible, readingStack.size, readingStack.lastOrNull()) {
+        val id = readingStack.lastOrNull() ?: return@remember null
+        worldBible?.entries?.firstOrNull { it.id == id }
+    }
+
+    // Bump epoch whenever cached media count or synced timestamp changes so BitmapFactory reloads fresh plates
+    val mediaCacheEpoch = remember(worldBible?.syncedAtMillis, cachedMediaCount) {
+        ((worldBible?.syncedAtMillis ?: 0L).hashCode() * 31) + cachedMediaCount
+    }
+
+    val safFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            viewModel.importWikiSafFolder(treeUri)
+        }
+    }
+
+    val singleFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { fileUri ->
+        if (fileUri != null) {
+            viewModel.importWikiSingleFile(fileUri)
+        }
+    }
+
+    // Hardware Back pops the dossier navigation stack cleanly before returning to Hub
+    BackHandler(enabled = readingStack.isNotEmpty()) {
+        readingStack.removeAt(readingStack.lastIndex)
+    }
+
     // Cross-link navigation from Card Vault
-    LaunchedEffect(highlightedLoreId, articles, characters) {
+    LaunchedEffect(highlightedLoreId, worldBible, characters) {
         val target = highlightedLoreId ?: return@LaunchedEffect
-        val matchedArticle = articles.find { it.id == target }
-        if (matchedArticle != null) {
+        val matchedEntry = worldBible?.entries?.firstOrNull {
+            it.id == target || it.title.equals(target, ignoreCase = true)
+        }
+        if (matchedEntry != null) {
             subTab = 0
-            readingArticle = matchedArticle
+            readingStack.clear()
+            readingStack.add(matchedEntry.id)
             viewModel.clearHighlightedLore()
             return@LaunchedEffect
         }
@@ -127,14 +176,23 @@ fun LoreWikiScreen(
         }
     }
 
-    val filteredArticles = remember(articles, searchQuery) {
-        val q = searchQuery.trim().lowercase()
-        if (q.isBlank()) articles else articles.filter {
-            it.title.lowercase().contains(q) ||
-                it.category.lowercase().contains(q) ||
-                it.summary.lowercase().contains(q) ||
-                it.markdownContent.lowercase().contains(q)
+    val bucketCounts = remember(worldBible) {
+        worldBible?.let { WorldBibleWikiParser.bucketCounts(it) } ?: emptyMap()
+    }
+
+    val filteredWikiEntries = remember(worldBible, selectedBucket, searchQuery) {
+        val snap = worldBible ?: return@remember emptyList()
+        WorldBibleWikiParser.filterEntries(snap, selectedBucket, searchQuery)
+    }
+
+    val relationshipCountsByEntry = remember(worldBible) {
+        val snap = worldBible ?: return@remember emptyMap<String, Int>()
+        val counts = mutableMapOf<String, Int>()
+        snap.links.forEach { edge ->
+            counts[edge.sourceId] = (counts[edge.sourceId] ?: 0) + 1
+            counts[edge.targetId] = (counts[edge.targetId] ?: 0) + 1
         }
+        counts
     }
 
     val filteredCharacters = remember(characters, searchQuery) {
@@ -154,20 +212,47 @@ fun LoreWikiScreen(
     ) {
         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
             NexusSectionHeader(
-                title = "Lore & RP Wiki",
-                subtitle = "Markdown worldbuilding archives & BigInt RP Character Personas",
+                title = if (subTab == 0) {
+                    worldBible?.worldName?.ifBlank { "Canon World Bible" } ?: "Canon World Bible"
+                } else {
+                    "RP Character Personas"
+                },
+                subtitle = if (subTab == 0) {
+                    val src = worldBible?.sourceLabel ?: "Local Cache"
+                    "Read-only player archive · $src"
+                } else {
+                    "Personal BigInt LP character sheets, summon chants & Memorial filters"
+                },
                 trailing = {
-                    Button(
-                        onClick = {
-                            if (subTab == 0) showCreateArticle = true else showCreateCharacter = true
-                        },
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = NexusViolet, contentColor = NexusBackground),
-                        modifier = Modifier.testTag("lore_create_button")
-                    ) {
-                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(if (subTab == 0) "Wiki" else "Persona", style = MaterialTheme.typography.labelMedium)
+                    if (subTab == 0) {
+                        // Collapsible Sync Sheet trigger — strictly NO wiki authoring buttons
+                        OutlinedButton(
+                            onClick = {
+                                viewModel.clearWikiSyncState()
+                                showSyncSheet = true
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            border = BorderStroke(1.dp, NexusCyan.copy(alpha = 0.7f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = NexusCyan),
+                            modifier = Modifier.testTag("wiki_open_sync_sheet_button")
+                        ) {
+                            Icon(Icons.Default.Sync, contentDescription = "Sync canon wiki", modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Sync", style = MaterialTheme.typography.labelMedium)
+                        }
+                    } else if (canEditPersonas) {
+                        Button(
+                            onClick = { showCreateCharacter = true },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = NexusViolet, contentColor = NexusBackground),
+                            modifier = Modifier.testTag("lore_create_persona_button")
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Persona", style = MaterialTheme.typography.labelMedium)
+                        }
+                    } else {
+                        NexusPillBadge(text = "VIEWER · READ-ONLY", accentColor = NexusGold)
                     }
                 }
             )
@@ -176,24 +261,34 @@ fun LoreWikiScreen(
         TabRow(
             selectedTabIndex = subTab,
             containerColor = NexusSurface,
-            contentColor = NexusViolet,
+            contentColor = NexusCyan,
             indicator = { tabPositions ->
                 TabRowDefaults.SecondaryIndicator(
                     modifier = Modifier.tabIndicatorOffset(tabPositions[subTab]),
-                    color = NexusViolet
+                    color = if (subTab == 0) NexusCyan else NexusViolet
                 )
             }
         ) {
             Tab(
                 selected = subTab == 0,
                 onClick = { subTab = 0 },
-                text = { Text("Wiki Articles (${articles.size})", style = MaterialTheme.typography.labelLarge) },
+                text = {
+                    Text(
+                        text = "Canon Wiki (${worldBible?.entries?.size ?: 0})",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                },
                 modifier = Modifier.testTag("lore_tab_wiki")
             )
             Tab(
                 selected = subTab == 1,
                 onClick = { subTab = 1 },
-                text = { Text("RP Personas (${characters.size})", style = MaterialTheme.typography.labelLarge) },
+                text = {
+                    Text(
+                        text = "RP Personas (${characters.size})",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                },
                 modifier = Modifier.testTag("lore_tab_personas")
             )
         }
@@ -207,8 +302,29 @@ fun LoreWikiScreen(
                 OutlinedTextField(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
-                    placeholder = { Text("Search lore, factions, timelines, or personas...") },
-                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = "Search lore", tint = NexusViolet) },
+                    placeholder = {
+                        Text(
+                            if (subTab == 0) {
+                                "Search canon entries, species, traits, eras, or tags..."
+                            } else {
+                                "Search RP personas, factions, or summon chants..."
+                            }
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = "Search lore",
+                            tint = if (subTab == 0) NexusCyan else NexusViolet
+                        )
+                    },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(Icons.Default.Close, contentDescription = "Clear search", tint = NexusTextMuted)
+                            }
+                        }
+                    },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -217,19 +333,63 @@ fun LoreWikiScreen(
             }
 
             if (subTab == 0) {
-                if (filteredArticles.isEmpty()) {
+                // Bucket Filter Chips (All, Characters, Factions, Locations, Species, Lore, Items)
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        WikiFilterBucket.entries.forEach { bucket ->
+                            val count = bucketCounts[bucket] ?: 0
+                            val accent = bucketAccentColor(bucket)
+                            val selected = selectedBucket == bucket
+                            FilterChip(
+                                selected = selected,
+                                onClick = { selectedBucket = bucket },
+                                label = {
+                                    Text(
+                                        text = "${bucket.label} ($count)",
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = NexusSurface,
+                                    labelColor = NexusTextSecondary,
+                                    selectedContainerColor = accent.copy(alpha = 0.2f),
+                                    selectedLabelColor = accent
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    borderColor = NexusBorder,
+                                    selectedBorderColor = accent
+                                ),
+                                modifier = Modifier.testTag("wiki_bucket_${bucket.key}")
+                            )
+                        }
+                    }
+                }
+
+                if (filteredWikiEntries.isEmpty()) {
                     item {
                         NexusEmptyStateCard(
-                            title = "No wiki articles found",
-                            subtitle = "Create a new Markdown lore entry and export it straight to GitHub."
+                            title = "No matching canon entries",
+                            subtitle = "Adjust your bucket filter or tap Sync in the header to import a LoreWeaver world_bible.json bundle."
                         )
                     }
                 } else {
-                    items(filteredArticles, key = { it.id }) { article ->
-                        WikiArticleCard(
-                            article = article,
-                            onRead = { readingArticle = article },
-                            onEdit = { editingArticle = article }
+                    items(filteredWikiEntries, key = { it.id }) { entry ->
+                        ReadOnlyWikiEntryCard(
+                            entry = entry,
+                            relationshipCount = relationshipCountsByEntry[entry.id] ?: 0,
+                            viewModel = viewModel,
+                            mediaCacheEpoch = mediaCacheEpoch,
+                            onOpen = {
+                                readingStack.clear()
+                                readingStack.add(entry.id)
+                            }
                         )
                     }
                 }
@@ -263,7 +423,7 @@ fun LoreWikiScreen(
                                     )
                                 )
                             },
-                            onDelete = if (persona.isUserCreated) {
+                            onDelete = if (persona.isUserCreated && canEditPersonas) {
                                 { viewModel.deleteRpCharacter(persona.id) }
                             } else null,
                             onFeedback = { viewModel.showStatus(it) }
@@ -274,116 +434,52 @@ fun LoreWikiScreen(
         }
     }
 
-    // Wiki Article Reader Dialog with Cross-Links & Export
-    readingArticle?.let { article ->
-        val linkedCards = cards.filter { it.id in article.linkedCardIds }
-        val linkedChars = characters.filter { it.id in article.linkedCharacterIds }
-        val jsonPayload = remember(article) { JsonExportUtil.wikiArticleToJson(article) }
-        val mdPayload = remember(article) { JsonExportUtil.wikiArticleToMarkdown(article) }
-
-        AlertDialog(
-            onDismissRequest = { readingArticle = null },
-            containerColor = NexusCard,
-            title = {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    NexusPillBadge(text = article.category, accentColor = NexusViolet)
-                    Text(article.title, style = MaterialTheme.typography.titleLarge, color = NexusTextPrimary)
+    // Audience-Clean Read-Only Dossier Dialog
+    val currentSnapshot = worldBible
+    if (activeReadingEntry != null && currentSnapshot != null) {
+        ReadOnlyWikiDetailDialog(
+            entry = activeReadingEntry,
+            snapshot = currentSnapshot,
+            viewModel = viewModel,
+            mediaCacheEpoch = mediaCacheEpoch,
+            canNavigateBack = readingStack.size > 1,
+            onNavigateBack = {
+                if (readingStack.size > 1) {
+                    readingStack.removeAt(readingStack.lastIndex)
                 }
             },
-            text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    MarkdownLiteRenderer(markdown = article.markdownContent)
-
-                    if (linkedCards.isNotEmpty()) {
-                        Text("CROSS-LINKED CARDS", style = MaterialTheme.typography.labelSmall, color = NexusCyan)
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            linkedCards.forEach { card ->
-                                OutlinedButton(
-                                    onClick = {
-                                        readingArticle = null
-                                        viewModel.openCardInVault(card.id)
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                    border = BorderStroke(1.dp, NexusCyan.copy(alpha = 0.6f))
-                                ) {
-                                    Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(14.dp), tint = NexusCyan)
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(card.name, style = MaterialTheme.typography.labelSmall, color = NexusCyan)
-                                }
-                            }
-                        }
-                    }
-
-                    if (linkedChars.isNotEmpty()) {
-                        Text("CROSS-LINKED PERSONAS", style = MaterialTheme.typography.labelSmall, color = NexusGold)
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            linkedChars.forEach { ch ->
-                                OutlinedButton(
-                                    onClick = {
-                                        readingArticle = null
-                                        subTab = 1
-                                        searchQuery = ch.name
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                    border = BorderStroke(1.dp, NexusGold.copy(alpha = 0.6f))
-                                ) {
-                                    Text(ch.name, style = MaterialTheme.typography.labelSmall, color = NexusGold)
-                                }
-                            }
-                        }
-                    }
-
-                    JsonExportActionRow(
-                        jsonPayload = jsonPayload,
-                        exportTitle = article.id,
-                        markdownPayload = mdPayload,
-                        onFeedback = { viewModel.showStatus(it) }
-                    )
+            onNavigateToEntry = { nextEntry ->
+                if (readingStack.lastOrNull() != nextEntry.id) {
+                    readingStack.add(nextEntry.id)
                 }
             },
-            confirmButton = {
-                Row {
-                    TextButton(onClick = {
-                        editingArticle = article
-                        readingArticle = null
-                    }) {
-                        Text("Edit", color = NexusGold)
-                    }
-                    TextButton(onClick = { readingArticle = null }) {
-                        Text("Close", color = NexusCyan)
-                    }
-                }
-            }
+            onDismiss = { readingStack.clear() }
         )
     }
 
-    if (showCreateArticle || editingArticle != null) {
-        WikiEditorDialog(
-            initial = editingArticle,
-            availableCards = cards,
-            onDismiss = {
-                showCreateArticle = false
-                editingArticle = null
+    // Collapsible Sync / Source Setup Sheet
+    if (showSyncSheet) {
+        WikiSyncSourceSheet(
+            snapshot = worldBible,
+            cachedMediaCount = cachedMediaCount,
+            savedRemoteUrl = configPrefs.wikiRemoteUrl,
+            hasSavedSafFolder = configPrefs.wikiSafTreeUri.isNotBlank(),
+            syncState = wikiSyncState,
+            onPickSafFolder = { safFolderLauncher.launch(null) },
+            onResyncSafFolder = { viewModel.resyncSavedWikiSafFolder() },
+            onPickSingleFile = {
+                singleFileLauncher.launch(arrayOf("application/json", "text/markdown", "text/plain", "*/*"))
             },
-            onSave = { saved ->
-                viewModel.saveWikiArticle(saved)
-                showCreateArticle = false
-                editingArticle = null
-                readingArticle = saved
-            }
+            onManualHttpsSync = { url, downloadMedia ->
+                viewModel.syncWikiFromRemoteHttpsUrl(url, downloadMedia)
+            },
+            onResetCache = { viewModel.resetWikiCacheToBundled() },
+            onDismiss = { showSyncSheet = false }
         )
     }
 
-    if (showCreateCharacter) {
+    // Personal RP Character Sheet Creation (Tab 1 only)
+    if (showCreateCharacter && canEditPersonas) {
         CreateCharacterDialog(
             decks = decks,
             onDismiss = { showCreateCharacter = false },
@@ -392,60 +488,6 @@ fun LoreWikiScreen(
                 showCreateCharacter = false
             }
         )
-    }
-}
-
-@Composable
-private fun WikiArticleCard(
-    article: WikiArticle,
-    onRead: () -> Unit,
-    onEdit: () -> Unit
-) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = NexusCard,
-        border = BorderStroke(1.dp, NexusBorder),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .clickable(onClick = onRead)
-            .testTag("wiki_article_${article.id}")
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                NexusPillBadge(text = article.category, accentColor = NexusViolet)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (article.updatedAt.isNotBlank()) {
-                        Text(article.updatedAt, style = MaterialTheme.typography.labelSmall, color = NexusTextMuted)
-                    }
-                    IconButton(onClick = onEdit, modifier = Modifier.size(36.dp)) {
-                        Icon(Icons.Default.Edit, contentDescription = "Edit wiki page", tint = NexusTextSecondary, modifier = Modifier.size(18.dp))
-                    }
-                }
-            }
-            Text(article.title, style = MaterialTheme.typography.titleLarge, color = NexusTextPrimary)
-            Text(
-                text = article.summary.ifBlank { article.markdownContent.take(120) },
-                style = MaterialTheme.typography.bodySmall,
-                color = NexusTextSecondary,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-            if (article.linkedCardIds.isNotEmpty() || article.linkedCharacterIds.isNotEmpty()) {
-                Text(
-                    text = "${article.linkedCardIds.size} linked cards · ${article.linkedCharacterIds.size} linked personas",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = NexusCyan
-                )
-            }
-        }
     }
 }
 
@@ -462,7 +504,7 @@ private fun RpCharacterCard(
 
     Surface(
         shape = RoundedCornerShape(16.dp),
-        color = NexusCard,
+        color = NexusSurface,
         border = BorderStroke(1.dp, NexusViolet.copy(alpha = 0.45f)),
         modifier = Modifier
             .fillMaxWidth()
@@ -497,10 +539,9 @@ private fun RpCharacterCard(
                 }
             }
 
-            // BigInt LP Badge
             Surface(
                 shape = RoundedCornerShape(8.dp),
-                color = NexusSurface,
+                color = NexusBackground,
                 border = BorderStroke(1.dp, NexusCyan.copy(alpha = 0.4f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -590,101 +631,6 @@ private fun RpCharacterCard(
             )
         }
     }
-}
-
-@Composable
-private fun WikiEditorDialog(
-    initial: WikiArticle?,
-    availableCards: List<CardEntry>,
-    onDismiss: () -> Unit,
-    onSave: (WikiArticle) -> Unit
-) {
-    var title by remember { mutableStateOf(initial?.title ?: "") }
-    var category by remember { mutableStateOf(initial?.category ?: "World Lore") }
-    var summary by remember { mutableStateOf(initial?.summary ?: "") }
-    var markdown by remember { mutableStateOf(initial?.markdownContent ?: "# New Lore Entry\n\nWrite your world lore in **Markdown** here.\n\n- Key faction or rule\n- Timeline milestone") }
-    var previewMode by remember { mutableStateOf(false) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = NexusCard,
-        title = { Text(if (initial == null) "Create Wiki Page" else "Edit Wiki Page", color = NexusTextPrimary) },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = !previewMode, onClick = { previewMode = false }, label = { Text("Markdown") })
-                    FilterChip(selected = previewMode, onClick = { previewMode = true }, label = { Text("Preview") })
-                }
-
-                if (previewMode) {
-                    MarkdownLiteRenderer(markdown = markdown)
-                } else {
-                    OutlinedTextField(
-                        value = title,
-                        onValueChange = { title = it },
-                        label = { Text("Article Title") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        listOf("World Lore", "Faction", "Timeline", "Ruleset").forEach { cat ->
-                            FilterChip(
-                                selected = category == cat,
-                                onClick = { category = cat },
-                                label = { Text(cat, style = MaterialTheme.typography.labelSmall) }
-                            )
-                        }
-                    }
-                    OutlinedTextField(
-                        value = summary,
-                        onValueChange = { summary = it },
-                        label = { Text("Short Summary") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = markdown,
-                        onValueChange = { markdown = it },
-                        label = { Text("Markdown Content") },
-                        minLines = 6,
-                        maxLines = 12,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    if (title.trim().isBlank()) return@Button
-                    val slug = title.trim().lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-')
-                    onSave(
-                        WikiArticle(
-                            id = initial?.id ?: "wiki-${slug.ifBlank { "page" }}-${UUID.randomUUID().toString().take(4)}",
-                            title = title.trim(),
-                            category = category,
-                            summary = summary.trim(),
-                            markdownContent = markdown,
-                            linkedCardIds = initial?.linkedCardIds ?: availableCards.take(1).map { it.id },
-                            linkedCharacterIds = initial?.linkedCharacterIds ?: emptyList(),
-                            updatedAt = "2026-11-22",
-                            isUserCreated = true
-                        )
-                    )
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = NexusViolet, contentColor = NexusBackground)
-            ) { Text("Save Wiki") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel", color = NexusTextSecondary) }
-        }
-    )
 }
 
 @Composable

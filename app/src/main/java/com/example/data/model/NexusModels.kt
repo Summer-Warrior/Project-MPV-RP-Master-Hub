@@ -1,5 +1,96 @@
 package com.example.data.model
 
+enum class SuiteRole(val label: String) {
+    VIEWER("Viewer"),
+    PLAYER("Player"),
+    ADMINISTRATIVE("Administrative");
+
+    companion object {
+        fun fromRaw(raw: String): SuiteRole {
+            return entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) } ?: VIEWER
+        }
+    }
+}
+
+enum class DiscordConnectionStatus(val label: String) {
+    ACTIVE("Active"),
+    LOST_ACCESS("Lost Access"),
+    REVOKED("Revoked");
+
+    companion object {
+        fun fromRaw(raw: String): DiscordConnectionStatus {
+            return entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) } ?: ACTIVE
+        }
+    }
+}
+
+enum class SuitePermissionAction {
+    BROWSE_PUBLIC,
+    MUTATE_TABLETOP,
+    EDIT_VAULT_AND_LORE,
+    POST_CHAT,
+    SEND_DISCORD_WEBHOOK,
+    MANAGE_OWN_DISCORDS,
+    MANAGE_HUB_APPS,
+    MANAGE_ACCOUNTS_AND_ROLES,
+    VIEW_AUDIT_LOGS,
+    LAUNCH_OWNER_SANDBOXES,
+    ACCESS_STEALTH_AUDITOR,
+    POST_JUDGE_RULING
+}
+
+data class LinkedDiscordConnection(
+    val discordUserId: String,
+    val discordHandle: String,
+    val label: String = "Main",
+    val status: DiscordConnectionStatus = DiscordConnectionStatus.ACTIVE,
+    val isPrimary: Boolean = false,
+    val linkedAt: String = "",
+    val lastUsedAt: String = ""
+)
+
+/**
+ * Shared Email-Anchored Suite Account (portable schema: mpv_suite_account_v1).
+ * Supports multiple Discord accounts per email, Lost-Access recovery, and
+ * VIEWER / PLAYER / ADMINISTRATIVE roles (with Admin sub-tiers).
+ */
+data class SuiteAccount(
+    val schemaVersion: String = SCHEMA_V1,
+    val accountId: String,
+    val primaryEmail: String,
+    val backupOwnerEmail: String = "",
+    val displayName: String,
+    val role: SuiteRole = SuiteRole.VIEWER,
+    val adminSubTier: AccessTier = AccessTier.PUBLIC,
+    val isProtectedOwner: Boolean = false,
+    val linkedDiscords: List<LinkedDiscordConnection> = emptyList(),
+    val createdAt: String = "",
+    val lastLoginAt: String = ""
+) {
+    companion object {
+        const val SCHEMA_V1 = "mpv_suite_account_v1"
+    }
+
+    fun activePrimaryDiscord(): LinkedDiscordConnection? {
+        return linkedDiscords.firstOrNull { it.status == DiscordConnectionStatus.ACTIVE && it.isPrimary }
+            ?: linkedDiscords.firstOrNull { it.status == DiscordConnectionStatus.ACTIVE }
+    }
+
+    fun activeDiscordIds(): List<String> {
+        return linkedDiscords.filter { it.status == DiscordConnectionStatus.ACTIVE }.map { it.discordUserId }
+    }
+}
+
+data class VerifiedOAuthIdentity(
+    val provider: String,
+    val email: String,
+    val displayName: String = "",
+    val discordUserId: String = "",
+    val discordHandle: String = "",
+    val serverAssignedRole: SuiteRole? = null,
+    val serverConfirmedOwner: Boolean = false
+)
+
 enum class AccessTier(val label: String, val isAdminOrOwner: Boolean) {
     PUBLIC("Public", false),
     DISCORD_SIGNED_IN("Discord Signed-In", false),
@@ -8,6 +99,12 @@ enum class AccessTier(val label: String, val isAdminOrOwner: Boolean) {
     LORE_REVIEWER_ADMIN("Lore Reviewer Admin", true),
     REPO_TECH_ADMIN("Repo Tech Admin", true),
     OWNER("Owner", true);
+
+    fun toSuiteRole(): SuiteRole = when (this) {
+        OWNER, CANON_ARCHITECT_ADMIN, LORE_REVIEWER_ADMIN, REPO_TECH_ADMIN -> SuiteRole.ADMINISTRATIVE
+        DISCORD_SIGNED_IN, GUILD_ROLE -> SuiteRole.PLAYER
+        PUBLIC -> SuiteRole.VIEWER
+    }
 
     companion object {
         fun fromRaw(raw: String): AccessTier {
@@ -87,7 +184,7 @@ data class AppEntry(
     val name: String,
     val subtitle: String,
     val description: String,
-    val type: String, // TCG_TOOL, TCG_CLIENT, LORE_WIKI, ASSET_VAULT, ENGINE_SANDBOX, ADMIN_AUDITOR, Official Client, Web Game, Tool
+    val type: String, // TCG_TOOL, TCG_CLIENT, LORE_WIKI, ASSET_VAULT, ENGINE_SANDBOX, RUNTIME, STORE, ANIMATION, ADMIN_AUDITOR, Official Client, Web Game, Tool
     val platforms: List<String>,
     val repoOwner: String = "",
     val repoName: String = "",
@@ -123,17 +220,29 @@ data class GitHubReleaseAsset(
 
 data class UserAuthSession(
     val isSignedIn: Boolean = false,
+    val accountId: String = "",
+    val displayName: String = "",
+    val suiteRole: SuiteRole = SuiteRole.VIEWER,
+    val isProtectedOwner: Boolean = false,
+    val authVerifiedViaOAuth: Boolean = false,
     val discordUserId: String = "",
     val discordHandle: String = "",
     val email: String = "",
+    val backupOwnerEmail: String = "",
     val avatarUrl: String = "",
     val resolvedTier: AccessTier = AccessTier.PUBLIC,
+    val linkedDiscords: List<LinkedDiscordConnection> = emptyList(),
     val googleDriveConnected: Boolean = false,
     val googleDriveEmail: String = "",
     val googleAccessToken: String = "",
     val sessionNonce: String = "",
     val issuedAtEpochMs: Long = 0L
-)
+) {
+    fun activeDiscordIds(): List<String> {
+        val active = linkedDiscords.filter { it.status == DiscordConnectionStatus.ACTIVE }.map { it.discordUserId }
+        return if (active.isNotEmpty()) active else listOfNotNull(discordUserId.takeIf { it.isNotBlank() })
+    }
+}
 
 data class AdminRoleBinding(
     val id: String,
@@ -149,6 +258,7 @@ data class LoginNotificationEntry(
     val discordUserId: String,
     val email: String,
     val resolvedTier: String,
+    val eventType: String = "LOGIN",
     val timestampLabel: String,
     val discordAlertStatus: String,
     val emailAlertStatus: String,

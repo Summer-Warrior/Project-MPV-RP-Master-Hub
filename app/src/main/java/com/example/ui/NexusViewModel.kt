@@ -2,10 +2,14 @@ package com.example.ui
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.auth.DiscordLockAuthManager
+import com.example.data.auth.DiscordLoginResolution
 import com.example.data.local.NexusConfigPrefs
 import com.example.data.local.NexusDatabase
 import com.example.data.local.NexusPreferences
@@ -27,6 +31,9 @@ import com.example.data.model.RpCharacter
 import com.example.data.model.RpChatMessage
 import com.example.data.model.SourceAuditReport
 import com.example.data.model.StandardTurnFlowFlag
+import com.example.data.model.SuiteAccount
+import com.example.data.model.SuitePermissionAction
+import com.example.data.model.SuiteRole
 import com.example.data.model.TabletopLogEntry
 import com.example.data.model.TabletopRuleEngineMode
 import com.example.data.model.TabletopState
@@ -40,6 +47,10 @@ import com.example.data.repository.NexusRepository
 import com.example.data.router.AppLaunchRouter
 import com.example.data.router.AppRouteDecision
 import com.example.data.util.BigIntMath
+import com.example.data.wiki.LocalWorldBibleStore
+import com.example.data.wiki.ReadOnlyWorldBibleSnapshot
+import com.example.data.wiki.WikiMediaPlate
+import com.example.data.wiki.WikiSyncState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -49,6 +60,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -73,6 +85,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     private val authManager = DiscordLockAuthManager()
     private val appLaunchRouter = AppLaunchRouter(gitHubStoreService)
     private val sourceAuditorService = SourceAuditorService(networkClient, gitHubStoreService)
+    private val worldBibleStore = LocalWorldBibleStore(application, networkClient)
 
     private val repository = NexusRepository(
         context = application,
@@ -88,6 +101,9 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     val webhookUrl: StateFlow<String> = repository.webhookUrl.stateIn(
         viewModelScope, SharingStarted.WhileSubscribed(5000), ""
     )
+    val suiteAccounts: StateFlow<List<SuiteAccount>> = repository.suiteAccounts.stateIn(
+        viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList()
+    )
     val adminRoleBindings: StateFlow<List<AdminRoleBinding>> = repository.adminRoleBindings.stateIn(
         viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList()
     )
@@ -98,12 +114,32 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     private val _authSession = MutableStateFlow(UserAuthSession())
     val authSession: StateFlow<UserAuthSession> = _authSession.asStateFlow()
 
-    // Local-only Developer Preview Mode override (usable only when authenticated as OWNER)
+    val activeAccount: StateFlow<SuiteAccount?> = combine(_authSession, suiteAccounts) { session, accounts ->
+        if (!session.isSignedIn) null
+        else accounts.firstOrNull {
+            it.accountId == session.accountId ||
+                authManager.normalizeEmail(it.primaryEmail) == authManager.normalizeEmail(session.email)
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    // Local-only Developer Role Preview override (usable only when authenticated as ADMINISTRATIVE)
+    private val _previewRoleOverride = MutableStateFlow<SuiteRole?>(null)
+    val previewRoleOverride: StateFlow<SuiteRole?> = _previewRoleOverride.asStateFlow()
+
     private val _previewOverrideTier = MutableStateFlow<AccessTier?>(null)
     val previewOverrideTier: StateFlow<AccessTier?> = _previewOverrideTier.asStateFlow()
 
-    val effectiveTier: StateFlow<AccessTier> = combine(_authSession, _previewOverrideTier) { session, override ->
-        authManager.effectiveTier(session, override)
+    val effectiveSuiteRole: StateFlow<SuiteRole> = combine(_authSession, _previewRoleOverride) { session, override ->
+        authManager.effectiveSuiteRole(session, override)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SuiteRole.VIEWER)
+
+    val effectiveTier: StateFlow<AccessTier> = combine(_authSession, _previewOverrideTier, _previewRoleOverride) { session, tierOverride, roleOverride ->
+        when (roleOverride) {
+            SuiteRole.VIEWER -> AccessTier.PUBLIC
+            SuiteRole.PLAYER -> AccessTier.GUILD_ROLE
+            SuiteRole.ADMINISTRATIVE -> if (session.resolvedTier.isAdminOrOwner) session.resolvedTier else AccessTier.OWNER
+            null -> authManager.effectiveTier(session, tierOverride)
+        }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AccessTier.PUBLIC)
 
     private val allRawApps: StateFlow<List<AppEntry>> = repository.apps.stateIn(
@@ -112,10 +148,11 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
 
     /**
      * STRICT STEALTH HIDING: strips hiddenFromUnauthorized apps (MPV-Notebook-Source-Auditor)
-     * from the reactive stream before it ever reaches the Hub UI, search, filters, or drawers.
+     * from the reactive stream before it ever reaches the Hub UI, search, filters, or drawers
+     * for any VIEWER or PLAYER user (zero "Locked" placeholder).
      */
-    val visibleApps: StateFlow<List<AppEntry>> = combine(allRawApps, effectiveTier) { appsList, tier ->
-        authManager.filterVisibleApps(appsList, tier)
+    val visibleApps: StateFlow<List<AppEntry>> = combine(allRawApps, effectiveSuiteRole, effectiveTier) { appsList, role, tier ->
+        authManager.filterVisibleApps(appsList, role, tier)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val cardPacks: StateFlow<List<CardPackEntry>> = repository.cardPacks.stateIn(
@@ -130,6 +167,15 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     val wikiArticles: StateFlow<List<WikiArticle>> = repository.wikiArticles.stateIn(
         viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList()
     )
+    private val _worldBibleSnapshot = MutableStateFlow<ReadOnlyWorldBibleSnapshot?>(null)
+    val worldBibleSnapshot: StateFlow<ReadOnlyWorldBibleSnapshot?> = _worldBibleSnapshot.asStateFlow()
+
+    private val _wikiSyncState = MutableStateFlow<WikiSyncState>(WikiSyncState.Idle)
+    val wikiSyncState: StateFlow<WikiSyncState> = _wikiSyncState.asStateFlow()
+
+    private val _cachedWikiMediaCount = MutableStateFlow(0)
+    val cachedWikiMediaCount: StateFlow<Int> = _cachedWikiMediaCount.asStateFlow()
+
     val rpCharacters: StateFlow<List<RpCharacter>> = repository.rpCharacters.stateIn(
         viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList()
     )
@@ -227,6 +273,8 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     init {
         viewModelScope.launch {
             repository.loadBundledRegistries()
+            // Local-files-first read-only canon wiki load (ZERO automatic network calls!)
+            loadLocalWorldBibleCacheInternal()
             // Restore persisted session
             val prefs = repository.configPrefs.first()
             if (prefs.activeSessionJson.isNotBlank()) {
@@ -243,6 +291,25 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- Navigation & Dialogs ---
 
+    fun canPerform(action: SuitePermissionAction): Boolean {
+        return authManager.isActionAllowed(effectiveSuiteRole.value, action)
+    }
+
+    private fun requirePermission(action: SuitePermissionAction, actionLabel: String): Boolean {
+        if (canPerform(action)) return true
+        val needed = when (action) {
+            SuitePermissionAction.MANAGE_HUB_APPS,
+            SuitePermissionAction.MANAGE_ACCOUNTS_AND_ROLES,
+            SuitePermissionAction.VIEW_AUDIT_LOGS,
+            SuitePermissionAction.LAUNCH_OWNER_SANDBOXES,
+            SuitePermissionAction.ACCESS_STEALTH_AUDITOR,
+            SuitePermissionAction.POST_JUDGE_RULING -> "ADMINISTRATIVE"
+            else -> "PLAYER or ADMINISTRATIVE"
+        }
+        showStatus("Role '${effectiveSuiteRole.value.name}' cannot $actionLabel. Requires $needed role.")
+        return false
+    }
+
     fun selectTab(index: Int) {
         _selectedNavIndex.value = index.coerceIn(0, 4)
     }
@@ -252,16 +319,14 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     fun openAuthDialog() { _showAuthDialog.value = true }
     fun dismissAuthDialog() { _showAuthDialog.value = false }
     fun openNotificationsDialog() {
+        if (!requirePermission(SuitePermissionAction.VIEW_AUDIT_LOGS, "view login audit logs")) return
         _showNotificationsDialog.value = true
         viewModelScope.launch { repository.markAllNotificationsRead() }
     }
     fun dismissNotificationsDialog() { _showNotificationsDialog.value = false }
 
     fun openOwnerAuditorSheet() {
-        if (!effectiveTier.value.isAdminOrOwner) {
-            showStatus("Authorized Owner or Admin session required.")
-            return
-        }
+        if (!requirePermission(SuitePermissionAction.ACCESS_STEALTH_AUDITOR, "open Administrative Console")) return
         _showOwnerAuditorSheet.value = true
     }
     fun dismissOwnerAuditorSheet() { _showOwnerAuditorSheet.value = false }
@@ -309,7 +374,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun isAuthorizedToLaunch(app: AppEntry): Boolean {
-        return authManager.isAuthorizedToLaunch(app, effectiveTier.value)
+        return authManager.isAuthorizedToLaunch(app, effectiveTier.value, effectiveSuiteRole.value)
     }
 
     fun isInstalledOnDevice(context: Context, app: AppEntry): Boolean {
@@ -321,8 +386,8 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
             selectTab(if (app.id.contains("vault", true)) 1 else 2)
             return
         }
-        if (!authManager.isAuthorizedToLaunch(app, effectiveTier.value)) {
-            showStatus("\"${app.name}\" requires ${app.accessTier} access. Sign in with Discord + Email.")
+        if (!authManager.isAuthorizedToLaunch(app, effectiveTier.value, effectiveSuiteRole.value)) {
+            showStatus("\"${app.name}\" requires ${app.accessTier} access. Sign in with your Suite Account.")
             _showAuthDialog.value = true
             return
         }
@@ -335,7 +400,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                     appLaunchRouter.executeInstalledLaunch(context, decision.intent).fold(
                         onSuccess = {
                             val handoffNote = if (decision.sessionHandoffIncluded) {
-                                " with verified Discord + Drive-email session handoff"
+                                " with shared Suite Account handoff (${_authSession.value.suiteRole.name})"
                             } else ""
                             showStatus("Launched installed ${app.name}$handoffNote.")
                         },
@@ -349,7 +414,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                     appLaunchRouter.openUrlInCustomTab(context, decision.targetUrl).fold(
                         onSuccess = {
                             val msg = if (decision.sessionHandoffIncluded) {
-                                "Opened ${app.name} Web Portal with verified Admin handoff."
+                                "Opened ${app.name} Web Portal with Suite Account handoff."
                             } else {
                                 "Opened ${app.name} in-app browser."
                             }
@@ -375,8 +440,10 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openWebFallbackFromDownloadSheet(context: Context, app: AppEntry) {
         val base = app.webUrl.ifBlank { app.externalUrl }
-        val target = if (app.id == AppLaunchRouter.AUDITOR_APP_ID && _authSession.value.resolvedTier.isAdminOrOwner) {
-            appLaunchRouter.appendAuditorSessionHandoff(base, _authSession.value)
+        val isSuite = appLaunchRouter.isSuiteSatelliteApp(app) && _authSession.value.isSignedIn
+        val isAuditor = app.id == AppLaunchRouter.AUDITOR_APP_ID && _authSession.value.suiteRole == SuiteRole.ADMINISTRATIVE
+        val target = if (isSuite) {
+            appLaunchRouter.appendSuiteAccountHandoff(base, _authSession.value, includeAuditorExtras = isAuditor)
         } else base
         dismissDownloadSheet()
         appLaunchRouter.openUrlInCustomTab(context, target).onFailure {
@@ -386,8 +453,8 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
 
     fun launchDedicatedSourceAuditor(context: Context) {
         val auditor = allRawApps.value.firstOrNull { it.id == AppLaunchRouter.AUDITOR_APP_ID }
-        if (auditor == null || !authManager.isAppVisibleToEffectiveTier(auditor, effectiveTier.value)) {
-            showStatus("Source Auditor requires Owner or allowlisted Admin tier.")
+        if (auditor == null || !authManager.isAppVisibleToEffectiveRole(auditor, effectiveSuiteRole.value, effectiveTier.value)) {
+            showStatus("Source Auditor requires ADMINISTRATIVE role.")
             return
         }
         dismissOwnerAuditorSheet()
@@ -436,24 +503,34 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
             }
             uri.scheme == "nexus-master-hub" && uri.host == "oauth" && uri.path == "/discord" -> {
                 authManager.consumeDiscordCallback(uri).fold(
-                    onSuccess = { (code, _) ->
-                        showStatus("Discord OAuth2 PKCE code verified (${code.take(6)}...). Confirm your email to finish role sync.")
-                        _showAuthDialog.value = true
+                    onSuccess = { (code, verifier) ->
+                        val worker = configPrefs.value.gatekeeperWorkerUrl
+                        if (worker.isNotBlank()) {
+                            signInWithVerifiedOAuthToken("discord", code, verifier)
+                        } else {
+                            showStatus("Discord OAuth2 PKCE code verified (${code.take(6)}...). Configure Gatekeeper Worker URL to exchange token, or complete sign-in.")
+                            _showAuthDialog.value = true
+                        }
                     },
                     onFailure = { showStatus(it.message ?: "Discord OAuth2 callback error.") }
                 )
             }
             uri.scheme == "nexus-master-hub" && uri.host == "oauth" && uri.path == "/google" -> {
                 authManager.consumeGoogleCallback(uri).fold(
-                    onSuccess = { (code, _) ->
-                        val updated = _authSession.value.copy(
-                            googleDriveConnected = true,
-                            googleDriveEmail = _authSession.value.email.ifBlank { configPrefs.value.ownerEmail },
-                            googleAccessToken = code
-                        )
-                        _authSession.value = updated
-                        viewModelScope.launch { repository.saveActiveSessionJson(authManager.serializeSession(updated)) }
-                        showStatus("Google Drive (drive.file) connected for ${updated.googleDriveEmail}.")
+                    onSuccess = { (code, verifier) ->
+                        val worker = configPrefs.value.gatekeeperWorkerUrl
+                        if (worker.isNotBlank() && configPrefs.value.requireVerifiedOAuth && !_authSession.value.isSignedIn) {
+                            signInWithVerifiedOAuthToken("google", code, verifier)
+                        } else {
+                            val updated = _authSession.value.copy(
+                                googleDriveConnected = true,
+                                googleDriveEmail = _authSession.value.email.ifBlank { configPrefs.value.ownerEmail },
+                                googleAccessToken = code
+                            )
+                            _authSession.value = updated
+                            viewModelScope.launch { repository.saveActiveSessionJson(authManager.serializeSession(updated)) }
+                            showStatus("Google Drive (drive.file) connected for ${updated.googleDriveEmail}.")
+                        }
                     },
                     onFailure = { showStatus(it.message ?: "Google Drive callback error.") }
                 )
@@ -462,9 +539,130 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Connects a Discord account with ANY Drive-enabled email address (not Gmail-only),
-     * verifies Owner (DimitriWhisenhunt@gmail.com) or allowlisted Admin roles, saves locally,
-     * and dispatches Owner login alerts to the Notification Screen, Discord Webhook, and Email relay.
+     * Public-Launch Verified OAuth / Gatekeeper Worker Sign-In:
+     * Exchanges a Google Sign-In / Discord OAuth2 PKCE code or signed Gatekeeper token server-side
+     * so strangers can NEVER spoof the Owner email when REQUIRE_VERIFIED_OAUTH is true.
+     */
+    fun signInWithVerifiedOAuthToken(
+        provider: String,
+        tokenOrCode: String,
+        pkceVerifier: String = ""
+    ) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            val prefs = configPrefs.value
+            val verifiedRes = sourceAuditorService.verifyOAuthTokenWithGatekeeper(
+                gatekeeperWorkerUrl = prefs.gatekeeperWorkerUrl,
+                provider = provider,
+                tokenOrCode = tokenOrCode,
+                pkceVerifier = pkceVerifier
+            )
+            verifiedRes.fold(
+                onSuccess = { identity ->
+                    var account = authManager.resolveOrCreateAccountByEmail(
+                        email = identity.email,
+                        displayName = identity.displayName,
+                        existingAccounts = suiteAccounts.value,
+                        ownerEmail = prefs.ownerEmail,
+                        backupOwnerEmail = prefs.backupOwnerEmail,
+                        bindings = adminRoleBindings.value,
+                        defaultNewRole = identity.serverAssignedRole ?: SuiteRole.PLAYER,
+                        serverConfirmedOwner = identity.serverConfirmedOwner
+                    )
+                    if (identity.discordUserId.isNotBlank() || identity.discordHandle.isNotBlank()) {
+                        account = authManager.linkDiscordToAccount(
+                            account = account,
+                            discordUserId = identity.discordUserId,
+                            discordHandle = identity.discordHandle.ifBlank { account.displayName },
+                            label = "OAuth Verified",
+                            makePrimary = account.activePrimaryDiscord() == null
+                        )
+                    }
+                    commitAccountSessionAndAlert(
+                        account = account,
+                        eventType = "VERIFIED_OAUTH_${provider.uppercase(Locale.US)}",
+                        authVerifiedViaOAuth = true
+                    )
+                    _isBusy.value = false
+                    _showAuthDialog.value = false
+                    showStatus("Verified OAuth sign-in complete: ${account.displayName} (${account.role.name}).")
+                },
+                onFailure = { err ->
+                    _isBusy.value = false
+                    showStatus(err.message ?: "Verified OAuth sign-in failed.")
+                }
+            )
+        }
+    }
+
+    /**
+     * Email-Anchored Suite Account Login:
+     * Restores the existing SuiteAccount by normalized primary email OR Owner backup recovery email
+     * (including ALL linked Discord connections and assigned role even after a lost Discord account).
+     * Automatically blocked when REQUIRE_VERIFIED_OAUTH == true unless backed by verified OAuth.
+     */
+    fun signInWithEmail(
+        email: String,
+        displayName: String = "",
+        optionalDiscordHandle: String = "",
+        optionalDiscordId: String = "",
+        discordLabel: String = "Main"
+    ) {
+        val prefs = configPrefs.value
+        val modeCheck = authManager.validateAuthMode(
+            requireVerifiedOAuth = prefs.requireVerifiedOAuth,
+            isVerifiedOAuth = false
+        )
+        if (modeCheck.isFailure) {
+            showStatus(modeCheck.exceptionOrNull()?.message ?: "Verified OAuth is required.")
+            return
+        }
+        val cleanEmail = email.trim()
+        if (!authManager.isValidEmail(cleanEmail)) {
+            showStatus("Enter a valid email address (any Drive-enabled domain).")
+            return
+        }
+        viewModelScope.launch {
+            _isBusy.value = true
+            val existing = suiteAccounts.value
+            var account = authManager.resolveOrCreateAccountByEmail(
+                email = cleanEmail,
+                displayName = displayName,
+                existingAccounts = existing,
+                ownerEmail = prefs.ownerEmail,
+                backupOwnerEmail = prefs.backupOwnerEmail,
+                bindings = adminRoleBindings.value,
+                defaultNewRole = SuiteRole.PLAYER
+            )
+            if (optionalDiscordHandle.isNotBlank() || optionalDiscordId.isNotBlank()) {
+                account = authManager.linkDiscordToAccount(
+                    account = account,
+                    discordUserId = optionalDiscordId,
+                    discordHandle = optionalDiscordHandle.ifBlank { account.displayName },
+                    label = discordLabel,
+                    makePrimary = account.activePrimaryDiscord() == null
+                )
+            }
+            val usedBackup = prefs.backupOwnerEmail.isNotBlank() &&
+                authManager.normalizeEmail(cleanEmail) == authManager.normalizeEmail(prefs.backupOwnerEmail)
+            commitAccountSessionAndAlert(
+                account = account,
+                eventType = if (usedBackup) "OWNER_BACKUP_EMAIL_RECOVERY" else "EMAIL_LOGIN",
+                authVerifiedViaOAuth = false
+            )
+            _isBusy.value = false
+            _showAuthDialog.value = false
+            val recoveryNote = if (usedBackup) " via Owner Backup Recovery Email" else ""
+            showStatus("Signed in as ${account.displayName}$recoveryNote (${account.role.name} · ${account.linkedDiscords.size} linked Discord(s)).")
+        }
+    }
+
+    /**
+     * Discord Login (Snowflake ID / OAuth2 PKCE):
+     * - Blocked for manual unverified input when REQUIRE_VERIFIED_OAUTH == true.
+     * - Matches Snowflake ID against ACTIVE linkedDiscords across accounts to restore the linked email account.
+     * - Rejects REVOKED or LOST_ACCESS Discord IDs and prompts Email recovery.
+     * - If unlinked and a valid email is supplied, anchors to that email account and links the Discord.
      */
     fun connectDiscordAccountWithEmail(
         discordHandle: String,
@@ -472,86 +670,361 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
         email: String,
         hasGuildRole: Boolean
     ) {
+        val prefs = configPrefs.value
+        val modeCheck = authManager.validateAuthMode(
+            requireVerifiedOAuth = prefs.requireVerifiedOAuth,
+            isVerifiedOAuth = false
+        )
+        if (modeCheck.isFailure) {
+            showStatus(modeCheck.exceptionOrNull()?.message ?: "Verified OAuth is required.")
+            return
+        }
         val cleanHandle = discordHandle.trim()
         val cleanId = discordSnowflakeId.trim()
         val cleanEmail = email.trim()
-        if (cleanHandle.isBlank() || !authManager.isValidEmail(cleanEmail)) {
-            showStatus("Provide a Discord handle and a valid email address (any Drive-enabled domain).")
-            return
-        }
 
         viewModelScope.launch {
             _isBusy.value = true
-            val prefs = configPrefs.value
-            val tier = authManager.resolveTierForIdentity(
-                discordUserId = cleanId,
-                email = cleanEmail,
-                ownerEmail = prefs.ownerEmail,
-                bindings = adminRoleBindings.value,
-                hasGuildRole = hasGuildRole
-            )
-            val newSession = UserAuthSession(
-                isSignedIn = true,
-                discordUserId = cleanId.ifBlank { "discord-${UUID.randomUUID().toString().take(8)}" },
-                discordHandle = cleanHandle,
-                email = cleanEmail,
-                resolvedTier = tier,
-                googleDriveConnected = _authSession.value.googleDriveConnected,
-                googleDriveEmail = _authSession.value.googleDriveEmail.ifBlank { cleanEmail },
-                googleAccessToken = _authSession.value.googleAccessToken,
-                sessionNonce = UUID.randomUUID().toString(),
-                issuedAtEpochMs = System.currentTimeMillis()
-            )
-            _authSession.value = newSession
-            _previewOverrideTier.value = null
-            repository.saveActiveSessionJson(authManager.serializeSession(newSession))
+            if (cleanId.isNotBlank()) {
+                when (val resolution = authManager.resolveDiscordLogin(cleanId, suiteAccounts.value)) {
+                    is DiscordLoginResolution.BlockedConnection -> {
+                        _isBusy.value = false
+                        showStatus(resolution.reason)
+                        return@launch
+                    }
+                    is DiscordLoginResolution.MatchedAccount -> {
+                        val updated = authManager.linkDiscordToAccount(
+                            account = resolution.account,
+                            discordUserId = cleanId,
+                            discordHandle = cleanHandle.ifBlank { resolution.matchedConnection.discordHandle },
+                            label = resolution.matchedConnection.label,
+                            makePrimary = resolution.matchedConnection.isPrimary
+                        )
+                        commitAccountSessionAndAlert(updated, eventType = "DISCORD_LOGIN")
+                        _isBusy.value = false
+                        _showAuthDialog.value = false
+                        showStatus("Restored ${updated.primaryEmail} via active Discord ${updated.activePrimaryDiscord()?.discordHandle} (${updated.role.name}).")
+                        return@launch
+                    }
+                    DiscordLoginResolution.NotLinked -> Unit
+                }
+            }
 
-            val (discordAlertStatus, emailAlertStatus) = sourceAuditorService.dispatchOwnerLoginAlerts(
-                session = newSession,
+            if (cleanHandle.isBlank() || !authManager.isValidEmail(cleanEmail)) {
+                _isBusy.value = false
+                showStatus("Provide a Discord handle and a valid email address (any Drive-enabled domain).")
+                return@launch
+            }
+
+            val baseAccount = authManager.resolveOrCreateAccountByEmail(
+                email = cleanEmail,
+                displayName = cleanHandle,
+                existingAccounts = suiteAccounts.value,
                 ownerEmail = prefs.ownerEmail,
-                discordWebhookUrl = prefs.webhookUrl,
-                gatekeeperWorkerUrl = prefs.gatekeeperWorkerUrl
+                backupOwnerEmail = prefs.backupOwnerEmail,
+                bindings = adminRoleBindings.value,
+                defaultNewRole = if (hasGuildRole) SuiteRole.PLAYER else SuiteRole.PLAYER
             )
-            val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
-            repository.recordLoginNotification(
-                LoginNotificationEntry(
-                    id = UUID.randomUUID().toString(),
-                    discordHandle = newSession.discordHandle,
-                    discordUserId = newSession.discordUserId,
-                    email = newSession.email,
-                    resolvedTier = newSession.resolvedTier.name,
-                    timestampLabel = stamp,
-                    discordAlertStatus = discordAlertStatus,
-                    emailAlertStatus = emailAlertStatus,
-                    isRead = false
-                )
+            val linked = authManager.linkDiscordToAccount(
+                account = baseAccount,
+                discordUserId = cleanId,
+                discordHandle = cleanHandle,
+                label = if (baseAccount.linkedDiscords.isEmpty()) "Main" else "Linked",
+                makePrimary = true
             )
+            commitAccountSessionAndAlert(linked, eventType = "DISCORD_LINK_LOGIN")
             _isBusy.value = false
             _showAuthDialog.value = false
-            showStatus("Signed in as $cleanHandle (${tier.label}). Owner login alert recorded.")
+            showStatus("Signed in as ${linked.displayName} (${linked.role.name}). Owner alert recorded.")
         }
+    }
+
+    fun linkAdditionalDiscord(handle: String, snowflakeId: String, label: String, makePrimary: Boolean) {
+        if (!requirePermission(SuitePermissionAction.MANAGE_OWN_DISCORDS, "link Discord connections")) return
+        val current = activeAccount.value ?: return
+        if (handle.trim().isBlank() && snowflakeId.trim().isBlank()) {
+            showStatus("Enter a Discord handle or Snowflake ID to link.")
+            return
+        }
+        viewModelScope.launch {
+            val updated = authManager.linkDiscordToAccount(
+                account = current,
+                discordUserId = snowflakeId,
+                discordHandle = handle.ifBlank { snowflakeId },
+                label = label.ifBlank { "Backup" },
+                makePrimary = makePrimary
+            )
+            commitAccountSessionAndAlert(updated, eventType = "DISCORD_LINKED")
+            showStatus("Linked Discord '${handle.ifBlank { snowflakeId }}' to ${updated.primaryEmail}.")
+        }
+    }
+
+    fun switchActivePrimaryDiscord(discordUserId: String) {
+        if (!requirePermission(SuitePermissionAction.MANAGE_OWN_DISCORDS, "switch primary Discord")) return
+        val current = activeAccount.value ?: return
+        viewModelScope.launch {
+            val updated = authManager.switchPrimaryDiscord(current, discordUserId)
+            commitAccountSessionAndAlert(updated, eventType = "PRIMARY_DISCORD_SWITCHED")
+            showStatus("Switched active primary Discord to ${updated.activePrimaryDiscord()?.discordHandle}.")
+        }
+    }
+
+    fun markDiscordLostAccessAndLinkNew(
+        lostDiscordId: String,
+        newHandle: String,
+        newSnowflakeId: String,
+        newLabel: String = "Recovered Main"
+    ) {
+        if (!requirePermission(SuitePermissionAction.MANAGE_OWN_DISCORDS, "recover lost Discord")) return
+        val current = activeAccount.value ?: return
+        if (newHandle.trim().isBlank() && newSnowflakeId.trim().isBlank()) {
+            showStatus("Provide your new Discord handle or Snowflake ID to complete recovery.")
+            return
+        }
+        viewModelScope.launch {
+            val updated = authManager.markLostAccessAndLinkNewDiscord(
+                account = current,
+                lostDiscordId = lostDiscordId,
+                newDiscordId = newSnowflakeId,
+                newDiscordHandle = newHandle.ifBlank { newSnowflakeId },
+                newLabel = newLabel
+            )
+            commitAccountSessionAndAlert(updated, eventType = "DISCORD_LOST_ACCESS_RECOVERY")
+            showStatus("Marked old Discord as LOST_ACCESS and activated ${updated.activePrimaryDiscord()?.discordHandle} under ${updated.primaryEmail}.")
+        }
+    }
+
+    fun adminSetAccountRole(accountId: String, newRole: SuiteRole, adminSubTier: AccessTier = AccessTier.CANON_ARCHITECT_ADMIN) {
+        if (!requirePermission(SuitePermissionAction.MANAGE_ACCOUNTS_AND_ROLES, "change account roles")) return
+        val target = suiteAccounts.value.firstOrNull { it.accountId == accountId } ?: return
+        val prefs = configPrefs.value
+        val guard = authManager.canModifyAccountRole(target, newRole, prefs.ownerEmail, prefs.backupOwnerEmail)
+        if (guard.isFailure) {
+            showStatus(guard.exceptionOrNull()?.message ?: "Protected Owner account cannot be demoted.")
+            return
+        }
+        viewModelScope.launch {
+            val effectiveSub = when (newRole) {
+                SuiteRole.ADMINISTRATIVE -> if (adminSubTier.isAdminOrOwner) adminSubTier else AccessTier.CANON_ARCHITECT_ADMIN
+                SuiteRole.PLAYER -> AccessTier.GUILD_ROLE
+                SuiteRole.VIEWER -> AccessTier.PUBLIC
+            }
+            val updated = target.copy(role = newRole, adminSubTier = effectiveSub)
+            repository.saveSuiteAccount(updated)
+            if (_authSession.value.accountId == updated.accountId) {
+                val refreshed = authManager.buildSessionFromAccount(
+                    updated,
+                    _authSession.value.googleDriveConnected,
+                    _authSession.value.googleDriveEmail,
+                    _authSession.value.googleAccessToken,
+                    _authSession.value.authVerifiedViaOAuth
+                )
+                _authSession.value = refreshed
+                repository.saveActiveSessionJson(authManager.serializeSession(refreshed))
+            }
+            sourceAuditorService.syncSuiteAccountWithGatekeeper(
+                prefs.gatekeeperWorkerUrl,
+                authManager.serializeSuiteAccountJson(updated),
+                "ADMIN_ROLE_CHANGED"
+            )
+            showStatus("Updated ${updated.primaryEmail} role -> ${newRole.name}.")
+        }
+    }
+
+    fun adminDeleteSuiteAccount(accountId: String) {
+        if (!requirePermission(SuitePermissionAction.MANAGE_ACCOUNTS_AND_ROLES, "delete accounts")) return
+        val target = suiteAccounts.value.firstOrNull { it.accountId == accountId } ?: return
+        val prefs = configPrefs.value
+        val guard = authManager.canDeleteAccount(target, prefs.ownerEmail, prefs.backupOwnerEmail)
+        if (guard.isFailure) {
+            showStatus(guard.exceptionOrNull()?.message ?: "Protected Owner account cannot be deleted.")
+            return
+        }
+        viewModelScope.launch {
+            repository.deleteSuiteAccount(accountId)
+            showStatus("Deleted account ${target.primaryEmail}.")
+        }
+    }
+
+    fun adminRevokeDiscordConnection(accountId: String, discordUserId: String) {
+        if (!requirePermission(SuitePermissionAction.MANAGE_ACCOUNTS_AND_ROLES, "revoke Discord links")) return
+        val target = suiteAccounts.value.firstOrNull { it.accountId == accountId } ?: return
+        val prefs = configPrefs.value
+        val guard = authManager.canRevokeAccountOrDiscord(
+            target = target,
+            actorIsProtectedOwner = _authSession.value.isProtectedOwner,
+            primaryOwnerEmail = prefs.ownerEmail,
+            backupOwnerEmail = prefs.backupOwnerEmail
+        )
+        if (guard.isFailure) {
+            showStatus(guard.exceptionOrNull()?.message ?: "Protected Owner connections cannot be revoked by other Admins.")
+            return
+        }
+        viewModelScope.launch {
+            val updated = authManager.revokeDiscordConnection(target, discordUserId)
+            repository.saveSuiteAccount(updated)
+            if (_authSession.value.accountId == updated.accountId) {
+                val refreshed = authManager.buildSessionFromAccount(
+                    updated,
+                    _authSession.value.googleDriveConnected,
+                    _authSession.value.googleDriveEmail,
+                    _authSession.value.googleAccessToken,
+                    _authSession.value.authVerifiedViaOAuth
+                )
+                _authSession.value = refreshed
+                repository.saveActiveSessionJson(authManager.serializeSession(refreshed))
+            }
+            sourceAuditorService.syncSuiteAccountWithGatekeeper(
+                prefs.gatekeeperWorkerUrl,
+                authManager.serializeSuiteAccountJson(updated),
+                "DISCORD_REVOKED"
+            )
+            showStatus("Revoked Discord ID $discordUserId on ${updated.primaryEmail} (email account preserved).")
+        }
+    }
+
+    fun saveBackupOwnerEmail(backupEmail: String) {
+        if (!requirePermission(SuitePermissionAction.MANAGE_ACCOUNTS_AND_ROLES, "configure Owner backup recovery email")) return
+        if (!_authSession.value.isProtectedOwner) {
+            showStatus("Only the Protected Owner may change the Owner Backup Recovery Email.")
+            return
+        }
+        val clean = backupEmail.trim()
+        if (clean.isNotBlank() && !authManager.isValidEmail(clean)) {
+            showStatus("Enter a valid backup recovery email address (any Drive-enabled domain).")
+            return
+        }
+        if (clean.isNotBlank() && authManager.normalizeEmail(clean) == authManager.normalizeEmail(configPrefs.value.ownerEmail)) {
+            showStatus("Backup Owner Email should be different from your Primary Owner Email.")
+            return
+        }
+        viewModelScope.launch {
+            repository.saveBackupOwnerEmail(clean)
+            val ownerAcct = suiteAccounts.value.firstOrNull { it.isProtectedOwner }
+            if (ownerAcct != null) {
+                val updated = ownerAcct.copy(backupOwnerEmail = clean, isProtectedOwner = true)
+                repository.saveSuiteAccount(updated)
+                if (_authSession.value.accountId == updated.accountId) {
+                    val refreshed = authManager.buildSessionFromAccount(
+                        updated,
+                        _authSession.value.googleDriveConnected,
+                        _authSession.value.googleDriveEmail,
+                        _authSession.value.googleAccessToken,
+                        _authSession.value.authVerifiedViaOAuth
+                    )
+                    _authSession.value = refreshed
+                    repository.saveActiveSessionJson(authManager.serializeSession(refreshed))
+                }
+                sourceAuditorService.syncSuiteAccountWithGatekeeper(
+                    configPrefs.value.gatekeeperWorkerUrl,
+                    authManager.serializeSuiteAccountJson(updated),
+                    "OWNER_BACKUP_EMAIL_UPDATED"
+                )
+            }
+            showStatus(
+                if (clean.isBlank()) "Cleared Backup Owner Recovery Email."
+                else "Saved Backup Owner Recovery Email ($clean). Both primary & backup emails restore OWNER."
+            )
+        }
+    }
+
+    fun setRequireVerifiedOAuth(enabled: Boolean) {
+        if (!requirePermission(SuitePermissionAction.MANAGE_ACCOUNTS_AND_ROLES, "toggle Public-Launch OAuth mode")) return
+        if (configPrefs.value.requireVerifiedOAuthLockedByBuild && !enabled) {
+            showStatus("REQUIRE_VERIFIED_OAUTH is locked ON by .env / BuildConfig for public launch.")
+            return
+        }
+        viewModelScope.launch {
+            repository.saveRequireVerifiedOAuth(enabled)
+            showStatus(
+                if (enabled) "Public-Launch Auth Mode ENABLED (REQUIRE_VERIFIED_OAUTH=true): Manual email typing & Owner shortcut disabled."
+                else "Local Preview Auth Mode active (REQUIRE_VERIFIED_OAUTH=false)."
+            )
+        }
+    }
+
+    private suspend fun commitAccountSessionAndAlert(
+        account: SuiteAccount,
+        eventType: String,
+        authVerifiedViaOAuth: Boolean = _authSession.value.authVerifiedViaOAuth
+    ) {
+        val prefs = configPrefs.value
+        repository.saveSuiteAccount(account)
+        val newSession = authManager.buildSessionFromAccount(
+            account = account,
+            existingGoogleDriveConnected = _authSession.value.googleDriveConnected,
+            existingGoogleDriveEmail = _authSession.value.googleDriveEmail,
+            existingGoogleAccessToken = _authSession.value.googleAccessToken,
+            authVerifiedViaOAuth = authVerifiedViaOAuth
+        )
+        _authSession.value = newSession
+        _previewRoleOverride.value = null
+        _previewOverrideTier.value = null
+        repository.saveActiveSessionJson(authManager.serializeSession(newSession))
+
+        sourceAuditorService.syncSuiteAccountWithGatekeeper(
+            gatekeeperWorkerUrl = prefs.gatekeeperWorkerUrl,
+            accountJson = authManager.serializeSuiteAccountJson(account),
+            eventType = eventType
+        )
+
+        val (discordAlertStatus, emailAlertStatus) = sourceAuditorService.dispatchOwnerLoginAlerts(
+            session = newSession,
+            ownerEmail = prefs.ownerEmail.ifBlank { "Configured Owner" },
+            discordWebhookUrl = prefs.webhookUrl,
+            gatekeeperWorkerUrl = prefs.gatekeeperWorkerUrl,
+            eventType = eventType
+        )
+        val stamp = authManager.nowStamp()
+        repository.recordLoginNotification(
+            LoginNotificationEntry(
+                id = UUID.randomUUID().toString(),
+                discordHandle = newSession.discordHandle.ifBlank { newSession.displayName },
+                discordUserId = newSession.discordUserId.ifBlank { "email-only" },
+                email = newSession.email,
+                resolvedTier = "${newSession.suiteRole.name} · ${newSession.resolvedTier.name}",
+                eventType = eventType,
+                timestampLabel = stamp,
+                discordAlertStatus = discordAlertStatus,
+                emailAlertStatus = emailAlertStatus,
+                isRead = false
+            )
+        )
     }
 
     fun signOutDiscord() {
         viewModelScope.launch {
             _authSession.value = UserAuthSession()
+            _previewRoleOverride.value = null
             _previewOverrideTier.value = null
             _showOwnerAuditorSheet.value = false
             repository.saveActiveSessionJson("")
-            showStatus("Signed out. Stealth Admin tools hidden.")
+            showStatus("Signed out to VIEWER mode. Administrative tools hidden.")
         }
     }
 
-    fun setDeveloperPreviewTier(tier: AccessTier?) {
-        if (_authSession.value.resolvedTier != AccessTier.OWNER) return
-        _previewOverrideTier.value = tier
+    fun setDeveloperRolePreview(role: SuiteRole?) {
+        if (_authSession.value.suiteRole != SuiteRole.ADMINISTRATIVE) return
+        _previewRoleOverride.value = role
+        _previewOverrideTier.value = null
         showStatus(
-            if (tier == null) "Developer Preview disabled (Live OWNER mode)."
+            if (role == null) "Developer Role Preview disabled (Live ADMINISTRATIVE mode)."
+            else "Developer Role Preview active: viewing as ${role.name}."
+        )
+    }
+
+    fun setDeveloperPreviewTier(tier: AccessTier?) {
+        if (_authSession.value.suiteRole != SuiteRole.ADMINISTRATIVE) return
+        _previewOverrideTier.value = tier
+        _previewRoleOverride.value = tier?.toSuiteRole()
+        showStatus(
+            if (tier == null) "Developer Preview disabled (Live ADMINISTRATIVE mode)."
             else "Developer Preview active: viewing as ${tier.name}."
         )
     }
 
     fun addAdminRoleBinding(identifier: String, identifierType: String, tier: AccessTier, label: String) {
+        if (!requirePermission(SuitePermissionAction.MANAGE_ACCOUNTS_AND_ROLES, "edit Admin allowlist")) return
         val clean = identifier.trim()
         if (clean.isBlank()) return
         viewModelScope.launch {
@@ -569,6 +1042,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteAdminRoleBinding(id: String) {
+        if (!requirePermission(SuitePermissionAction.MANAGE_ACCOUNTS_AND_ROLES, "remove Admin binding")) return
         viewModelScope.launch {
             repository.deleteAdminRoleBinding(id)
             showStatus("Removed Admin role binding.")
@@ -576,6 +1050,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteLoginNotification(id: String) {
+        if (!requirePermission(SuitePermissionAction.VIEW_AUDIT_LOGS, "manage login alerts")) return
         viewModelScope.launch { repository.deleteLoginNotification(id) }
     }
 
@@ -600,9 +1075,13 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     // OWNER / ADMIN SOURCE AUDITOR & DIFF FIXER
     // =========================================================================
 
-    fun updateAuditDocText(text: String) { _auditDocText.value = text }
+    fun updateAuditDocText(text: String) {
+        if (!requirePermission(SuitePermissionAction.ACCESS_STEALTH_AUDITOR, "edit Auditor snapshot")) return
+        _auditDocText.value = text
+    }
 
     fun fetchMasterDocFromDrive(docId: String, accessTokenOverride: String = "") {
+        if (!requirePermission(SuitePermissionAction.ACCESS_STEALTH_AUDITOR, "pull Google Drive document")) return
         viewModelScope.launch {
             _isBusy.value = true
             val token = accessTokenOverride.ifBlank { _authSession.value.googleAccessToken }
@@ -619,6 +1098,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun runSourceAudit(docId: String) {
+        if (!requirePermission(SuitePermissionAction.ACCESS_STEALTH_AUDITOR, "run Source Audit")) return
         viewModelScope.launch {
             _isBusy.value = true
             val result = sourceAuditorService.runSourceAudit(
@@ -638,6 +1118,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun approveAndWriteAuditToDrive(docId: String, accessTokenOverride: String = "") {
+        if (!requirePermission(SuitePermissionAction.ACCESS_STEALTH_AUDITOR, "write to Google Drive")) return
         val report = _auditReport.value ?: return
         viewModelScope.launch {
             _isBusy.value = true
@@ -654,7 +1135,6 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                     showStatus(msg)
                 },
                 onFailure = { err ->
-                    // Apply locally to draft if Drive OAuth token hasn't been authorized yet, while clearly telling Owner
                     _auditDocText.value = report.proposedDocumentText
                     showStatus("${err.message} Proposed fix staged in local editor.")
                 }
@@ -667,18 +1147,23 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     // =========================================================================
 
     fun postChatMessage(channel: ChatChannelType, body: String) {
+        if (!requirePermission(SuitePermissionAction.POST_CHAT, "post chat messages")) return
         val clean = body.trim()
         if (clean.isBlank()) return
         val session = _authSession.value
-        val sender = if (session.isSignedIn && session.discordHandle.isNotBlank()) {
-            session.discordHandle
-        } else "Guest Duelist"
+        val role = effectiveSuiteRole.value
+        val sender = session.discordHandle.ifBlank { session.displayName.ifBlank { "Verified Player" } }
+        val badge = if (channel == ChatChannelType.OOC_RULING_CALL && role == SuiteRole.ADMINISTRATIVE) {
+            "JUDGE · ADMINISTRATIVE"
+        } else {
+            role.name
+        }
         val stamp = SimpleDateFormat("HH:mm", Locale.US).format(Date())
         val msg = RpChatMessage(
             id = UUID.randomUUID().toString(),
             channel = channel,
             senderName = sender,
-            senderTier = effectiveTier.value.name,
+            senderTier = badge,
             body = clean,
             timestampLabel = stamp
         )
@@ -688,10 +1173,12 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     // --- Hub / Vault / Lore / Discord Standard Mutations ---
 
     fun togglePinApp(app: AppEntry) {
+        if (!requirePermission(SuitePermissionAction.MANAGE_HUB_APPS, "pin or unpin Hub apps")) return
         viewModelScope.launch { repository.togglePinApp(app.id, app.isPinned) }
     }
 
     fun saveUserApp(app: AppEntry) {
+        if (!requirePermission(SuitePermissionAction.MANAGE_HUB_APPS, "register custom Hub apps")) return
         viewModelScope.launch {
             repository.saveUserApp(app)
             showStatus("Saved \"${app.name}\" to local Hub registry.")
@@ -699,6 +1186,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteUserApp(id: String) {
+        if (!requirePermission(SuitePermissionAction.MANAGE_HUB_APPS, "delete custom Hub apps")) return
         viewModelScope.launch {
             repository.deleteUserApp(id)
             showStatus("Removed custom app manifest.")
@@ -706,6 +1194,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveCard(card: CardEntry) {
+        if (!requirePermission(SuitePermissionAction.EDIT_VAULT_AND_LORE, "create or edit cards")) return
         viewModelScope.launch {
             repository.saveCard(card)
             showStatus("Saved card \"${card.name}\" (${card.codeString}).")
@@ -713,6 +1202,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteCard(id: String) {
+        if (!requirePermission(SuitePermissionAction.EDIT_VAULT_AND_LORE, "delete cards")) return
         viewModelScope.launch {
             repository.deleteCard(id)
             showStatus("Deleted custom card.")
@@ -720,6 +1210,10 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun importFederatedPackUrl(url: String, onDone: (Boolean, String) -> Unit = { _, _ -> }) {
+        if (!requirePermission(SuitePermissionAction.EDIT_VAULT_AND_LORE, "import card packs")) {
+            onDone(false, "Sign in as Player or Administrative to import card packs.")
+            return
+        }
         viewModelScope.launch {
             _isBusy.value = true
             val result = repository.importFederatedPackFromUrl(url)
@@ -740,6 +1234,10 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun importFederatedPackJson(rawJson: String, onDone: (Boolean, String) -> Unit = { _, _ -> }) {
+        if (!requirePermission(SuitePermissionAction.EDIT_VAULT_AND_LORE, "import card packs")) {
+            onDone(false, "Sign in as Player or Administrative to import card packs.")
+            return
+        }
         viewModelScope.launch {
             val result = repository.importFederatedPackFromRawJson(rawJson)
             result.fold(
@@ -758,6 +1256,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveDeck(deck: DeckEntry) {
+        if (!requirePermission(SuitePermissionAction.EDIT_VAULT_AND_LORE, "create or edit decks")) return
         viewModelScope.launch {
             repository.saveDeck(deck)
             showStatus("Saved deck \"${deck.name}\" (${deck.cardIds.size} cards).")
@@ -765,20 +1264,148 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteDeck(id: String) {
+        if (!requirePermission(SuitePermissionAction.EDIT_VAULT_AND_LORE, "delete decks")) return
         viewModelScope.launch {
             repository.deleteDeck(id)
             showStatus("Deleted deck.")
         }
     }
 
-    fun saveWikiArticle(article: WikiArticle) {
+    // =========================================================================
+    // AUDIENCE-CLEAN READ-ONLY WORLD BIBLE VIEWER (LOCAL-FILES-FIRST + MANUAL SYNC)
+    // =========================================================================
+
+    private suspend fun loadLocalWorldBibleCacheInternal() {
+        worldBibleStore.loadLocalSnapshot().fold(
+            onSuccess = { snapshot ->
+                _worldBibleSnapshot.value = snapshot
+                _cachedWikiMediaCount.value = worldBibleStore.countCachedMediaFiles()
+            },
+            onFailure = { err ->
+                Log.w("NexusViewModel", "Local wiki load failed: ${err.message}", err)
+                _wikiSyncState.value = WikiSyncState.Error(err.message ?: "Unable to load local canon cache.")
+            }
+        )
+    }
+
+    fun clearWikiSyncState() {
+        _wikiSyncState.value = WikiSyncState.Idle
+    }
+
+    fun importWikiSingleFile(fileUri: Uri) {
         viewModelScope.launch {
-            repository.saveWikiArticle(article)
-            showStatus("Saved wiki entry \"${article.title}\".")
+            _wikiSyncState.value = WikiSyncState.Syncing("Importing local canon file...")
+            worldBibleStore.importSingleDocumentUri(fileUri).fold(
+                onSuccess = { outcome ->
+                    _worldBibleSnapshot.value = outcome.snapshot
+                    _cachedWikiMediaCount.value = outcome.cachedMediaCount
+                    _wikiSyncState.value = WikiSyncState.Success(outcome.summaryMessage)
+                    showStatus(outcome.summaryMessage)
+                },
+                onFailure = { err ->
+                    val reason = err.message ?: "Unable to import selected file."
+                    _wikiSyncState.value = WikiSyncState.Error(reason)
+                    showStatus(reason)
+                }
+            )
         }
     }
 
+    fun importWikiSafFolder(treeUri: Uri) {
+        viewModelScope.launch {
+            _wikiSyncState.value = WikiSyncState.Syncing("Scanning LoreWeaver folder & media plates...")
+            try {
+                getApplication<Application>().contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (e: SecurityException) {
+                Log.w("NexusViewModel", "Persistable SAF read permission not granted; proceeding for current session: ${e.message}")
+            }
+            preferences.saveWikiSafTreeUri(treeUri.toString())
+            worldBibleStore.importSafFolderTree(treeUri).fold(
+                onSuccess = { outcome ->
+                    _worldBibleSnapshot.value = outcome.snapshot
+                    _cachedWikiMediaCount.value = outcome.cachedMediaCount
+                    _wikiSyncState.value = WikiSyncState.Success(outcome.summaryMessage)
+                    showStatus(outcome.summaryMessage)
+                },
+                onFailure = { err ->
+                    val reason = err.message ?: "Folder import failed."
+                    _wikiSyncState.value = WikiSyncState.Error(reason)
+                    showStatus(reason)
+                }
+            )
+        }
+    }
+
+    fun resyncSavedWikiSafFolder() {
+        val savedUriStr = configPrefs.value.wikiSafTreeUri
+        if (savedUriStr.isBlank()) {
+            _wikiSyncState.value = WikiSyncState.Error("No LoreWeaver folder linked yet. Choose a folder first.")
+            return
+        }
+        importWikiSafFolder(Uri.parse(savedUriStr))
+    }
+
+    /**
+     * Manual on-demand remote HTTPS sync ONLY — never called automatically on startup or resume.
+     */
+    fun syncWikiFromRemoteHttpsUrl(rawUrl: String, downloadReferencedMedia: Boolean = true) {
+        val cleanUrl = rawUrl.trim()
+        if (cleanUrl.isBlank()) {
+            _wikiSyncState.value = WikiSyncState.Error("Enter an https:// URL to a world_bible.json or .md file.")
+            return
+        }
+        viewModelScope.launch {
+            _wikiSyncState.value = WikiSyncState.Syncing("Fetching canon bundle over HTTPS...")
+            preferences.saveWikiRemoteUrl(cleanUrl)
+            worldBibleStore.syncFromRemoteHttpsUrl(cleanUrl, downloadReferencedMedia).fold(
+                onSuccess = { outcome ->
+                    _worldBibleSnapshot.value = outcome.snapshot
+                    _cachedWikiMediaCount.value = outcome.cachedMediaCount
+                    _wikiSyncState.value = WikiSyncState.Success(outcome.summaryMessage)
+                    showStatus(outcome.summaryMessage)
+                },
+                onFailure = { err ->
+                    val reason = err.message ?: "Manual HTTPS sync failed."
+                    _wikiSyncState.value = WikiSyncState.Error(reason)
+                    showStatus(reason)
+                }
+            )
+        }
+    }
+
+    fun resetWikiCacheToBundled() {
+        viewModelScope.launch {
+            _wikiSyncState.value = WikiSyncState.Syncing("Clearing local wiki cache...")
+            worldBibleStore.clearLocalWikiCache().fold(
+                onSuccess = { snapshot ->
+                    _worldBibleSnapshot.value = snapshot
+                    _cachedWikiMediaCount.value = 0
+                    val msg = "Cleared local wiki cache and restored bundled local canon."
+                    _wikiSyncState.value = WikiSyncState.Success(msg)
+                    showStatus(msg)
+                },
+                onFailure = { err ->
+                    val reason = err.message ?: "Unable to reset wiki cache."
+                    _wikiSyncState.value = WikiSyncState.Error(reason)
+                    showStatus(reason)
+                }
+            )
+        }
+    }
+
+    fun resolveWikiMediaFile(plate: WikiMediaPlate): File? {
+        return worldBibleStore.resolveLocalMediaFile(plate)
+    }
+
+    suspend fun decodeWikiMediaBitmap(plate: WikiMediaPlate, maxDimensionPx: Int = 1024): Bitmap? {
+        return worldBibleStore.decodeDownsampledBitmap(plate, maxDimensionPx)
+    }
+
     fun saveRpCharacter(character: RpCharacter) {
+        if (!requirePermission(SuitePermissionAction.EDIT_VAULT_AND_LORE, "create or edit RP personas")) return
         viewModelScope.launch {
             repository.saveRpCharacter(character)
             showStatus("Saved Avatar/Memorial dossier \"${character.name}\".")
@@ -786,6 +1413,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteRpCharacter(id: String) {
+        if (!requirePermission(SuitePermissionAction.EDIT_VAULT_AND_LORE, "delete RP personas")) return
         viewModelScope.launch {
             repository.deleteRpCharacter(id)
             showStatus("Deleted RP persona.")
@@ -793,6 +1421,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveDiscordResource(resource: DiscordResource) {
+        if (!requirePermission(SuitePermissionAction.SEND_DISCORD_WEBHOOK, "add Discord directory entries")) return
         viewModelScope.launch {
             repository.saveDiscordResource(resource)
             showStatus("Added \"${resource.name}\" to Discord directory.")
@@ -800,6 +1429,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteDiscordResource(id: String) {
+        if (!requirePermission(SuitePermissionAction.SEND_DISCORD_WEBHOOK, "remove Discord directory entries")) return
         viewModelScope.launch {
             repository.deleteDiscordResource(id)
             showStatus("Removed custom Discord entry.")
@@ -807,6 +1437,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveWebhookUrl(url: String) {
+        if (!requirePermission(SuitePermissionAction.SEND_DISCORD_WEBHOOK, "configure Discord Webhooks")) return
         viewModelScope.launch {
             repository.saveWebhookUrl(url)
             showStatus(if (url.isBlank()) "Cleared saved webhook URL." else "Saved Discord Webhook locally.")
@@ -818,6 +1449,10 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
         draft: DiscordBroadcastDraft,
         onComplete: (Boolean, String) -> Unit
     ) {
+        if (!requirePermission(SuitePermissionAction.SEND_DISCORD_WEBHOOK, "broadcast to Discord Webhooks")) {
+            onComplete(false, "Sign in as Player or Administrative to broadcast to Discord.")
+            return
+        }
         viewModelScope.launch {
             _isBusy.value = true
             val result = repository.broadcastDiscordRp(
@@ -851,6 +1486,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     // =========================================================================
 
     fun setTabletopEngineMode(mode: TabletopRuleEngineMode) {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "switch Tabletop engine mode")) return
         _tabletopState.update { current ->
             current.copy(
                 engineMode = mode,
@@ -860,6 +1496,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setTurnFlowFlag(flag: StandardTurnFlowFlag) {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "change Turn-Flow flag")) return
         _tabletopState.update { current ->
             current.copy(
                 activeTurnFlowFlag = flag,
@@ -869,6 +1506,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun togglePieColor(colorName: String) {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "modify 20-Color Pie")) return
         _tabletopState.update { current ->
             val updated = if (colorName in current.selectedPieColors) {
                 current.selectedPieColors - colorName
@@ -880,10 +1518,12 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearPieColors() {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "clear 20-Color Pie")) return
         _tabletopState.update { it.copy(selectedPieColors = emptySet()) }
     }
 
     fun switchBoardLayout(mode: BoardLayoutMode) {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "switch board layout")) return
         _tabletopState.update { current ->
             val placedCards = current.zones.mapNotNull { it.cardInstance }
             val newZones = buildZonesForLayout(mode).toMutableList()
@@ -907,12 +1547,14 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadDeckIntoTabletop(deck: DeckEntry, navigateToBoard: Boolean = false) {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "load decks into Tabletop")) return
         loadDeckInternal(deck, cards.value)
         if (navigateToBoard) _selectedNavIndex.value = 2
         showStatus("Loaded \"${deck.name}\" into Tabletop.")
     }
 
     fun loadSingleCardIntoHand(card: CardEntry, navigateToBoard: Boolean = true) {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "add cards to Tabletop hand")) return
         _tabletopState.update { current ->
             val inst = BoardCardInstance(UUID.randomUUID().toString(), card)
             current.copy(
@@ -964,6 +1606,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun drawCard() {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "draw cards")) return
         _tabletopState.update { current ->
             if (current.library.isEmpty()) {
                 return@update current.copy(eventLog = appendLog(current, "Deck is empty — no cards left to draw."))
@@ -979,6 +1622,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun shuffleLibrary() {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "shuffle deck")) return
         _tabletopState.update { current ->
             current.copy(
                 library = current.library.shuffled(),
@@ -988,6 +1632,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectHandCard(instanceId: String?) {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "select hand cards")) return
         _tabletopState.update { current ->
             current.copy(
                 selectedHandInstanceId = if (current.selectedHandInstanceId == instanceId) null else instanceId,
@@ -997,6 +1642,14 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onZoneTapped(zoneId: String) {
+        if (!canPerform(SuitePermissionAction.MUTATE_TABLETOP)) {
+            // VIEWER spectator mode: allow read-only inspection of occupied zones without mutating board state
+            _tabletopState.update { current ->
+                val zone = current.zones.find { it.zoneId == zoneId }
+                current.copy(inspectingZoneId = if (zone?.cardInstance != null) zoneId else null)
+            }
+            return
+        }
         _tabletopState.update { current ->
             val zone = current.zones.find { it.zoneId == zoneId } ?: return@update current
             val selectedId = current.selectedHandInstanceId
@@ -1030,6 +1683,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun quickDeploySelectedHandCard() {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "deploy cards")) return
         _tabletopState.update { current ->
             val selectedId = current.selectedHandInstanceId ?: return@update current
             val openZone = current.zones.firstOrNull { it.cardInstance == null }
@@ -1046,6 +1700,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleZoneCardOrientation(zoneId: String) {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "rotate cards")) return
         _tabletopState.update { current ->
             val zone = current.zones.find { it.zoneId == zoneId } ?: return@update current
             val inst = zone.cardInstance ?: return@update current
@@ -1062,6 +1717,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun adjustZoneCardCounters(zoneId: String, delta: Int) {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "adjust counters")) return
         _tabletopState.update { current ->
             val zone = current.zones.find { it.zoneId == zoneId } ?: return@update current
             val inst = zone.cardInstance ?: return@update current
@@ -1076,6 +1732,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun returnZoneCardToHand(zoneId: String) {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "return cards to hand")) return
         _tabletopState.update { current ->
             val zone = current.zones.find { it.zoneId == zoneId } ?: return@update current
             val inst = zone.cardInstance ?: return@update current
@@ -1089,6 +1746,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun sendZoneCardToGraveyard(zoneId: String) {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "send cards to graveyard")) return
         _tabletopState.update { current ->
             val zone = current.zones.find { it.zoneId == zoneId } ?: return@update current
             val inst = zone.cardInstance ?: return@update current
@@ -1102,6 +1760,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun adjustLifePoints(delta: String) {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "adjust Life Points")) return
         _tabletopState.update { current ->
             val updated = BigIntMath.add(current.lifePoints, delta)
             current.copy(
@@ -1112,6 +1771,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun multiplyLifePoints(factor: String) {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "multiply Life Points")) return
         _tabletopState.update { current ->
             val updated = BigIntMath.multiply(current.lifePoints, factor)
             current.copy(
@@ -1122,6 +1782,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setLifePointsExact(exactRaw: String) {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "set Life Points")) return
         if (!BigIntMath.isValidBigInt(exactRaw)) {
             showStatus("Enter a valid integer (any number of digits).")
             return
@@ -1136,6 +1797,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun adjustResourcePool(delta: String) {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "adjust Resource Pool")) return
         _tabletopState.update { current ->
             val added = BigIntMath.add(current.resourcePool, delta)
             val clamped = if (BigIntMath.parseOrZero(added).signum() < 0) "0" else added
@@ -1147,6 +1809,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setResourcePoolExact(exactRaw: String) {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "set Resource Pool")) return
         if (!BigIntMath.isValidBigInt(exactRaw)) return
         val normalized = BigIntMath.parseOrZero(exactRaw).toString()
         _tabletopState.update { current ->
@@ -1158,6 +1821,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectPhase(phase: TurnPhase) {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "change Turn Phase")) return
         _tabletopState.update { current ->
             current.copy(
                 currentPhase = phase,
@@ -1167,6 +1831,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun advancePhase() {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "advance Turn Phase")) return
         _tabletopState.update { current ->
             val phases = TurnPhase.entries
             val nextIdx = (phases.indexOf(current.currentPhase) + 1) % phases.size
@@ -1186,6 +1851,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun pushChainLink(title: String, detail: String, sourceCardId: String? = null) {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "push Chain/Stack links")) return
         if (title.isBlank()) return
         _tabletopState.update { current ->
             val linkNum = current.chainStack.size + 1
@@ -1198,6 +1864,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun resolveTopChainLink() {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "resolve Chain/Stack links")) return
         _tabletopState.update { current ->
             val top = current.chainStack.lastOrNull() ?: return@update current
             current.copy(
@@ -1208,6 +1875,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearChainStack() {
+        if (!requirePermission(SuitePermissionAction.MUTATE_TABLETOP, "clear Chain/Stack")) return
         _tabletopState.update { current ->
             if (current.chainStack.isEmpty()) return@update current
             current.copy(chainStack = emptyList(), eventLog = appendLog(current, "Cleared Chain/Stack."))

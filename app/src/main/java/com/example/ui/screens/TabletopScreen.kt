@@ -109,6 +109,8 @@ fun TabletopScreen(
     val state by viewModel.tabletopState.collectAsStateWithLifecycle()
     val decks by viewModel.decks.collectAsStateWithLifecycle()
     val chatMessages by viewModel.chatMessages.collectAsStateWithLifecycle()
+    val effectiveSuiteRole by viewModel.effectiveSuiteRole.collectAsStateWithLifecycle()
+    val canPlay = effectiveSuiteRole != com.example.data.model.SuiteRole.VIEWER
 
     var showDeckPicker by remember { mutableStateOf(false) }
     var showBigIntEditor by remember { mutableStateOf(false) }
@@ -153,43 +155,47 @@ fun TabletopScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedButton(
-                            onClick = { showDeckPicker = true },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            border = BorderStroke(1.dp, NexusCyan.copy(alpha = 0.6f)),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = NexusCyan),
-                            modifier = Modifier.testTag("tabletop_deck_picker")
-                        ) {
-                            Icon(Icons.Default.Style, contentDescription = "Select Deck", modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Deck", style = MaterialTheme.typography.labelMedium)
-                        }
-                        IconButton(
-                            onClick = {
-                                val placedCount = state.zones.count { it.cardInstance != null }
-                                viewModel.prepareBroadcastAndNavigate(
-                                    DiscordBroadcastDraft(
-                                        username = "Nexus Tabletop Relay",
-                                        title = "Duel Telemetry — Turn ${state.turnNumber} (${state.currentPhase.label})",
-                                        body = "Track: **${state.engineMode.label}**\nBoard: **${state.layoutMode.label}**\nTurn Flag: **${state.activeTurnFlowFlag.label}**\nLatest Action: ${state.eventLog.firstOrNull()?.message ?: "Board ready."}",
-                                        accentHex = 0x00E5FF,
-                                        fields = listOf(
-                                            "Life Points" to BigIntMath.formatWithCommas(state.lifePoints),
-                                            "Resource Pool" to BigIntMath.formatWithCommas(state.resourcePool),
-                                            "Units on Board" to "$placedCount",
-                                            "Chain/Stack" to "${state.chainStack.size} links"
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (!canPlay) {
+                            NexusPillBadge(text = "VIEWER · SPECTATOR", accentColor = NexusGold)
+                        } else {
+                            OutlinedButton(
+                                onClick = { showDeckPicker = true },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                border = BorderStroke(1.dp, NexusCyan.copy(alpha = 0.6f)),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = NexusCyan),
+                                modifier = Modifier.testTag("tabletop_deck_picker")
+                            ) {
+                                Icon(Icons.Default.Style, contentDescription = "Select Deck", modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Deck", style = MaterialTheme.typography.labelMedium)
+                            }
+                            IconButton(
+                                onClick = {
+                                    val placedCount = state.zones.count { it.cardInstance != null }
+                                    viewModel.prepareBroadcastAndNavigate(
+                                        DiscordBroadcastDraft(
+                                            username = "Nexus Tabletop Relay",
+                                            title = "Duel Telemetry — Turn ${state.turnNumber} (${state.currentPhase.label})",
+                                            body = "Track: **${state.engineMode.label}**\nBoard: **${state.layoutMode.label}**\nTurn Flag: **${state.activeTurnFlowFlag.label}**\nLatest Action: ${state.eventLog.firstOrNull()?.message ?: "Board ready."}",
+                                            accentHex = 0x00E5FF,
+                                            fields = listOf(
+                                                "Life Points" to BigIntMath.formatWithCommas(state.lifePoints),
+                                                "Resource Pool" to BigIntMath.formatWithCommas(state.resourcePool),
+                                                "Units on Board" to "$placedCount",
+                                                "Chain/Stack" to "${state.chainStack.size} links"
+                                            )
                                         )
                                     )
+                                },
+                                modifier = Modifier.testTag("tabletop_broadcast_discord")
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.Send,
+                                    contentDescription = "Broadcast duel status to Discord",
+                                    tint = NexusViolet
                                 )
-                            },
-                            modifier = Modifier.testTag("tabletop_broadcast_discord")
-                        ) {
-                            Icon(
-                                Icons.AutoMirrored.Filled.Send,
-                                contentDescription = "Broadcast duel status to Discord",
-                                tint = NexusViolet
-                            )
+                            }
                         }
                     }
                 }
@@ -975,11 +981,22 @@ fun TabletopScreen(
                             } else {
                                 channelMessages.takeLast(8).forEach { msg ->
                                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Text(
-                                            text = "${msg.senderName} · ${msg.channel.shortTag} · ${msg.timestampLabel}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = channelAccent
-                                        )
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "${msg.senderName} · ${msg.channel.shortTag} · ${msg.timestampLabel}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = channelAccent
+                                            )
+                                            if (msg.senderTier.isNotBlank()) {
+                                                NexusPillBadge(
+                                                    text = msg.senderTier,
+                                                    accentColor = if (msg.senderTier.contains("JUDGE", true) || msg.senderTier.contains("ADMIN", true)) NexusGold else channelAccent
+                                                )
+                                            }
+                                        }
                                         Text(
                                             text = msg.body,
                                             style = MaterialTheme.typography.bodySmall,
@@ -991,48 +1008,56 @@ fun TabletopScreen(
                         }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedTextField(
-                            value = chatInput,
-                            onValueChange = { chatInput = it },
-                            placeholder = {
-                                Text(
-                                    text = when (activeChatChannel) {
-                                        ChatChannelType.IC_CHAT -> "Speak in-character..."
-                                        ChatChannelType.OOC_NORMAL -> "Post OOC banter..."
-                                        ChatChannelType.OOC_RULING_CALL -> "Log a formal ruling call..."
-                                    },
-                                    style = MaterialTheme.typography.bodySmall
-                                )
-                            },
-                            singleLine = true,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("chat_channel_input")
-                        )
-                        Button(
-                            onClick = {
-                                if (chatInput.isNotBlank()) {
-                                    viewModel.postChatMessage(activeChatChannel, chatInput)
-                                    chatInput = ""
-                                }
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = channelAccent,
-                                contentColor = NexusBackground
-                            ),
-                            modifier = Modifier.testTag("chat_channel_send_button")
+                    if (canPlay) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Send,
-                                contentDescription = "Send to ${activeChatChannel.label}",
-                                modifier = Modifier.size(16.dp)
+                            OutlinedTextField(
+                                value = chatInput,
+                                onValueChange = { chatInput = it },
+                                placeholder = {
+                                    Text(
+                                        text = when (activeChatChannel) {
+                                            ChatChannelType.IC_CHAT -> "Speak in-character..."
+                                            ChatChannelType.OOC_NORMAL -> "Post OOC banter..."
+                                            ChatChannelType.OOC_RULING_CALL -> "Log a formal ruling call..."
+                                        },
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("chat_channel_input")
                             )
+                            Button(
+                                onClick = {
+                                    if (chatInput.isNotBlank()) {
+                                        viewModel.postChatMessage(activeChatChannel, chatInput)
+                                        chatInput = ""
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = channelAccent,
+                                    contentColor = NexusBackground
+                                ),
+                                modifier = Modifier.testTag("chat_channel_send_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Send,
+                                    contentDescription = "Send to ${activeChatChannel.label}",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
                         }
+                    } else {
+                        Text(
+                            text = "Spectator Mode (VIEWER): Sign in as Player or Administrative to post in IC / OOC / Ruling-Call channels.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = NexusTextMuted
+                        )
                     }
                 }
             }

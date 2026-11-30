@@ -33,7 +33,16 @@ interface NexusDao {
     @Query("DELETE FROM pinned_apps WHERE appId = :appId")
     suspend fun unpinApp(appId: String)
 
-    // Admin Allowlist & Login Notifications
+    // Suite-Wide Email-Anchored Accounts & Admin Allowlist
+    @Query("SELECT * FROM suite_accounts ORDER BY updatedAtEpochMs DESC")
+    fun observeSuiteAccounts(): Flow<List<SuiteAccountEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSuiteAccount(entity: SuiteAccountEntity)
+
+    @Query("DELETE FROM suite_accounts WHERE accountId = :accountId")
+    suspend fun deleteSuiteAccount(accountId: String)
+
     @Query("SELECT * FROM admin_role_bindings")
     fun observeAdminRoleBindings(): Flow<List<AdminRoleBindingEntity>>
 

@@ -85,8 +85,10 @@ fun DiscordRpScreen(
     val characters by viewModel.rpCharacters.collectAsStateWithLifecycle()
     val savedWebhook by viewModel.webhookUrl.collectAsStateWithLifecycle()
     val draft by viewModel.broadcastDraft.collectAsStateWithLifecycle()
+    val effectiveSuiteRole by viewModel.effectiveSuiteRole.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val canBroadcast = effectiveSuiteRole != com.example.data.model.SuiteRole.VIEWER
 
     var webhookInput by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf("All") }
@@ -115,15 +117,19 @@ fun DiscordRpScreen(
                 title = "Discord RP & Bots",
                 subtitle = "RP server directory, OAuth2 bot invites & local Webhook broadcaster",
                 trailing = {
-                    Button(
-                        onClick = { showAddResourceDialog = true },
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = NexusCyan, contentColor = NexusBackground),
-                        modifier = Modifier.testTag("add_discord_resource_button")
-                    ) {
-                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Add", style = MaterialTheme.typography.labelMedium)
+                    if (canBroadcast) {
+                        Button(
+                            onClick = { showAddResourceDialog = true },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = NexusCyan, contentColor = NexusBackground),
+                            modifier = Modifier.testTag("add_discord_resource_button")
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Add", style = MaterialTheme.typography.labelMedium)
+                        }
+                    } else {
+                        NexusPillBadge(text = "VIEWER · READ-ONLY", accentColor = NexusGold)
                     }
                 }
             )
@@ -296,7 +302,7 @@ fun DiscordRpScreen(
                     }
 
                     Button(
-                        enabled = !isBusy && draft.title.isNotBlank() && draft.body.isNotBlank(),
+                        enabled = canBroadcast && !isBusy && draft.title.isNotBlank() && draft.body.isNotBlank(),
                         onClick = {
                             viewModel.sendDiscordBroadcast(webhookInput, draft) { _, _ -> }
                         },
@@ -309,6 +315,8 @@ fun DiscordRpScreen(
                             CircularProgressIndicator(modifier = Modifier.size(16.dp), color = NexusBackground, strokeWidth = 2.dp)
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("Sending Embed...")
+                        } else if (!canBroadcast) {
+                            Text("Sign In as Player or Admin to Broadcast")
                         } else {
                             Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(8.dp))
@@ -359,7 +367,7 @@ fun DiscordRpScreen(
                 onOpenLink = {
                     openSafeExternalUrl(context, resource.inviteUrl) { err -> viewModel.showStatus(err) }
                 },
-                onDelete = if (resource.isUserCreated) {
+                onDelete = if (resource.isUserCreated && canBroadcast) {
                     { viewModel.deleteDiscordResource(resource.id) }
                 } else null,
                 onFeedback = { viewModel.showStatus(it) }
@@ -367,7 +375,7 @@ fun DiscordRpScreen(
         }
     }
 
-    if (showAddResourceDialog) {
+    if (showAddResourceDialog && canBroadcast) {
         AddDiscordResourceDialog(
             onDismiss = { showAddResourceDialog = false },
             onSave = { entry ->

@@ -18,9 +18,11 @@ val NexusGoldContainer = Color(0xFF3A2B0A)
 
 val NexusViolet = Color(0xFFB388FF)
 val NexusVioletContainer = Color(0xFF2A1F46)
+val NexusMagenta = Color(0xFFFF4081)
 
 val NexusDanger = Color(0xFFFF5252)
 val NexusSuccess = Color(0xFF00E676)
+val NexusEmerald = Color(0xFF00E676)
 
 val NexusTextPrimary = Color(0xFFF0F4FC)
 val NexusTextSecondary = Color(0xFF9FB0CC)

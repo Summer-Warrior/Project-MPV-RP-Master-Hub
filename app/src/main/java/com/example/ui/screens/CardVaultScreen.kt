@@ -92,8 +92,10 @@ fun CardVaultScreen(
     val cards by viewModel.cards.collectAsStateWithLifecycle()
     val packs by viewModel.cardPacks.collectAsStateWithLifecycle()
     val decks by viewModel.decks.collectAsStateWithLifecycle()
+    val effectiveSuiteRole by viewModel.effectiveSuiteRole.collectAsStateWithLifecycle()
     val highlightedCardId by viewModel.highlightedCardId.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
+    val canEdit = effectiveSuiteRole != com.example.data.model.SuiteRole.VIEWER
 
     var subTab by remember { mutableIntStateOf(0) } // 0 = Cards, 1 = Packs, 2 = Decks
     var searchQuery by remember { mutableStateOf("") }
@@ -156,32 +158,36 @@ fun CardVaultScreen(
                 title = "Infinite Card Vault",
                 subtitle = "Arbitrary-length BigInt IDs, extensible attributes & federated JSON packs",
                 trailing = {
-                    Button(
-                        onClick = {
-                            when (subTab) {
-                                0 -> showCreateCardDialog = true
-                                1 -> showImportPackDialog = true
-                                else -> showCreateDeckDialog = true
-                            }
-                        },
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = NexusCyan, contentColor = NexusBackground),
-                        modifier = Modifier.testTag("vault_primary_create_button")
-                    ) {
-                        Icon(
-                            imageVector = if (subTab == 1) Icons.Default.CloudDownload else Icons.Default.Add,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = when (subTab) {
-                                0 -> "Card"
-                                1 -> "Import"
-                                else -> "Deck"
+                    if (canEdit) {
+                        Button(
+                            onClick = {
+                                when (subTab) {
+                                    0 -> showCreateCardDialog = true
+                                    1 -> showImportPackDialog = true
+                                    else -> showCreateDeckDialog = true
+                                }
                             },
-                            style = MaterialTheme.typography.labelMedium
-                        )
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = NexusCyan, contentColor = NexusBackground),
+                            modifier = Modifier.testTag("vault_primary_create_button")
+                        ) {
+                            Icon(
+                                imageVector = if (subTab == 1) Icons.Default.CloudDownload else Icons.Default.Add,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = when (subTab) {
+                                    0 -> "Card"
+                                    1 -> "Import"
+                                    else -> "Deck"
+                                },
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    } else {
+                        NexusPillBadge(text = "VIEWER · READ-ONLY", accentColor = NexusGold)
                     }
                 }
             )
@@ -346,7 +352,7 @@ fun CardVaultScreen(
                             deck = deck,
                             allCards = cards,
                             onPlayInTabletop = { viewModel.loadDeckIntoTabletop(deck, navigateToBoard = true) },
-                            onDelete = if (deck.isUserCreated) {
+                            onDelete = if (deck.isUserCreated && canEdit) {
                                 { viewModel.deleteDeck(deck.id) }
                             } else null,
                             onFeedback = { viewModel.showStatus(it) }
@@ -371,7 +377,7 @@ fun CardVaultScreen(
                     inspectingCard = null
                 }
             } else null,
-            onDelete = if (card.isUserCreated) {
+            onDelete = if (card.isUserCreated && canEdit) {
                 {
                     viewModel.deleteCard(card.id)
                     inspectingCard = null

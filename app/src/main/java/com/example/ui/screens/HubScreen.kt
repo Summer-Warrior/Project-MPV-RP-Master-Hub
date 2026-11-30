@@ -102,11 +102,13 @@ fun HubScreen(
     val apps by viewModel.visibleApps.collectAsStateWithLifecycle()
     val cards by viewModel.cards.collectAsStateWithLifecycle()
     val articles by viewModel.wikiArticles.collectAsStateWithLifecycle()
-    val effectiveTier by viewModel.effectiveTier.collectAsStateWithLifecycle()
+    val effectiveSuiteRole by viewModel.effectiveSuiteRole.collectAsStateWithLifecycle()
     val session by viewModel.authSession.collectAsStateWithLifecycle()
-    val previewOverride by viewModel.previewOverrideTier.collectAsStateWithLifecycle()
+    val previewRoleOverride by viewModel.previewRoleOverride.collectAsStateWithLifecycle()
     val notifications by viewModel.loginNotifications.collectAsStateWithLifecycle()
     val context = LocalContext.current
+
+    val isAdmin = effectiveSuiteRole == com.example.data.model.SuiteRole.ADMINISTRATIVE
 
     var selectedPlatform by remember { mutableStateOf("All") }
     var selectedType by remember { mutableStateOf("All") }
@@ -164,14 +166,22 @@ fun HubScreen(
                             Icon(Icons.Default.Security, contentDescription = null, modifier = Modifier.size(15.dp))
                             Spacer(modifier = Modifier.width(5.dp))
                             Text(
-                                text = if (session.isSignedIn) effectiveTier.name else "Sign In",
+                                text = if (session.isSignedIn) effectiveSuiteRole.name else "Sign In · VIEWER",
                                 style = MaterialTheme.typography.labelSmall,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        if (previewOverride != null) {
-                            NexusPillBadge(text = "PREVIEW", accentColor = NexusGold)
+                        if (previewRoleOverride != null) {
+                            OutlinedButton(
+                                onClick = { viewModel.setDeveloperRolePreview(null) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                border = BorderStroke(1.dp, NexusGold),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = NexusGold),
+                                modifier = Modifier.testTag("exit_role_preview_button")
+                            ) {
+                                Text("EXIT PREVIEW", style = MaterialTheme.typography.labelSmall)
+                            }
                         }
                     }
 
@@ -183,32 +193,32 @@ fun HubScreen(
                             Icon(Icons.Default.CloudSync, contentDescription = "Sync Summer-Warrior GitHub repos", tint = NexusCyan)
                         }
 
-                        IconButton(
-                            onClick = { viewModel.openNotificationsDialog() },
-                            modifier = Modifier.testTag("hub_notifications_button")
-                        ) {
-                            BadgedBox(
-                                badge = {
-                                    if (unreadAlerts > 0) {
-                                        Badge(containerColor = NexusGold, contentColor = NexusBackground) {
-                                            Text(unreadAlerts.toString())
+                        // STRICT ROLE GUARD: Audit Notifications & Administrative Console are 100% hidden from VIEWER & PLAYER
+                        if (isAdmin) {
+                            IconButton(
+                                onClick = { viewModel.openNotificationsDialog() },
+                                modifier = Modifier.testTag("hub_notifications_button")
+                            ) {
+                                BadgedBox(
+                                    badge = {
+                                        if (unreadAlerts > 0) {
+                                            Badge(containerColor = NexusGold, contentColor = NexusBackground) {
+                                                Text(unreadAlerts.toString())
+                                            }
                                         }
                                     }
+                                ) {
+                                    Icon(Icons.Default.Notifications, contentDescription = "Login audit notifications", tint = NexusGold)
                                 }
-                            ) {
-                                Icon(Icons.Default.Notifications, contentDescription = "Login notifications", tint = NexusGold)
                             }
-                        }
 
-                        // STRICT STEALTH: Owner/Admin Auditor Console icon is 100% hidden from unauthorized users
-                        if (effectiveTier.isAdminOrOwner) {
                             IconButton(
                                 onClick = { viewModel.openOwnerAuditorSheet() },
                                 modifier = Modifier.testTag("hub_stealth_admin_button")
                             ) {
                                 Icon(
                                     Icons.Default.AdminPanelSettings,
-                                    contentDescription = "Owner & Admin Source Auditor",
+                                    contentDescription = "Administrative Console & Source Auditor",
                                     tint = NexusViolet
                                 )
                             }
@@ -224,6 +234,7 @@ fun HubScreen(
                 appCount = apps.size,
                 cardCount = cards.size,
                 loreCount = articles.size,
+                canManageHubApps = isAdmin,
                 onLaunchTabletop = { viewModel.selectTab(2) },
                 onRegisterApp = { showAddAppDialog = true },
                 onExportAllRegistry = {
@@ -321,10 +332,11 @@ fun HubScreen(
                     app = app,
                     isInstalled = installed,
                     isAuthorized = authorized,
+                    canManageHubApps = isAdmin,
                     onTogglePin = { viewModel.togglePinApp(app) },
                     onRouteAction = { viewModel.onAppCardTapped(context, app) },
                     onShowJson = { exportingApp = app },
-                    onDelete = if (app.isUserCreated) {
+                    onDelete = if (app.isUserCreated && isAdmin) {
                         { viewModel.deleteUserApp(app.id) }
                     } else null
                 )
@@ -332,7 +344,7 @@ fun HubScreen(
         }
     }
 
-    if (showAddAppDialog) {
+    if (showAddAppDialog && isAdmin) {
         RegisterAppManifestDialog(
             onDismiss = { showAddAppDialog = false },
             onSave = { entry ->
@@ -392,6 +404,7 @@ private fun HubHeroBanner(
     appCount: Int,
     cardCount: Int,
     loreCount: Int,
+    canManageHubApps: Boolean,
     onLaunchTabletop: () -> Unit,
     onRegisterApp: () -> Unit,
     onExportAllRegistry: () -> Unit
@@ -485,17 +498,19 @@ private fun HubHeroBanner(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Play Tabletop", maxLines = 1)
                     }
-                    OutlinedButton(
-                        onClick = onRegisterApp,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("register_app_button"),
-                        border = BorderStroke(1.dp, NexusViolet),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = NexusViolet)
-                    ) {
-                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Add App", maxLines = 1)
+                    if (canManageHubApps) {
+                        OutlinedButton(
+                            onClick = onRegisterApp,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("register_app_button"),
+                            border = BorderStroke(1.dp, NexusViolet),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = NexusViolet)
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Add App", maxLines = 1)
+                        }
                     }
                 }
             }
@@ -526,6 +541,7 @@ private fun HubAppCard(
     app: AppEntry,
     isInstalled: Boolean,
     isAuthorized: Boolean,
+    canManageHubApps: Boolean,
     onTogglePin: () -> Unit,
     onRouteAction: () -> Unit,
     onShowJson: () -> Unit,
@@ -591,12 +607,14 @@ private fun HubAppCard(
                     }
                 }
                 Row {
-                    IconButton(onClick = onTogglePin, modifier = Modifier.testTag("pin_app_${app.id}")) {
-                        Icon(
-                            imageVector = if (app.isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
-                            contentDescription = if (app.isPinned) "Unpin app" else "Pin app",
-                            tint = if (app.isPinned) NexusGold else NexusTextMuted
-                        )
+                    if (canManageHubApps) {
+                        IconButton(onClick = onTogglePin, modifier = Modifier.testTag("pin_app_${app.id}")) {
+                            Icon(
+                                imageVector = if (app.isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
+                                contentDescription = if (app.isPinned) "Unpin app" else "Pin app",
+                                tint = if (app.isPinned) NexusGold else NexusTextMuted
+                            )
+                        }
                     }
                     if (onDelete != null) {
                         IconButton(onClick = onDelete) {

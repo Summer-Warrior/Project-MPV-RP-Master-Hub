@@ -206,4 +206,242 @@ class ExampleRobolectricTest {
         assertEquals("Lore-Keeping-app", byName["LoreWeaver Admin Wiki"]?.getString("repoName"))
         assertEquals("MPV-Animation-Making-Software", byName["ChronoStage AI"]?.getString("repoName"))
     }
+
+    @Test
+    fun `email login resolves same account across multiple linked discords and lost-access recovery preserves role`() {
+        val auth = DiscordLockAuthManager()
+        val initial = auth.resolveOrCreateAccountByEmail(
+            email = "duelist@customdomain.org",
+            displayName = "Aria",
+            existingAccounts = emptyList(),
+            ownerEmail = "DimitriWhisenhunt@gmail.com",
+            bindings = emptyList(),
+            defaultNewRole = com.example.data.model.SuiteRole.PLAYER
+        )
+        val withMain = auth.linkDiscordToAccount(
+            account = initial,
+            discordUserId = "111000111",
+            discordHandle = "AriaMain#0001",
+            label = "Main",
+            makePrimary = true
+        )
+        val withBackup = auth.linkDiscordToAccount(
+            account = withMain,
+            discordUserId = "222000222",
+            discordHandle = "AriaBackup#0002",
+            label = "Backup",
+            makePrimary = false
+        )
+        assertEquals(2, withBackup.linkedDiscords.size)
+
+        // Email login (case-insensitive) resolves the exact same accountId and preserves role + both Discords
+        val restoredByEmail = auth.resolveOrCreateAccountByEmail(
+            email = "DUELIST@CustomDomain.org",
+            displayName = "",
+            existingAccounts = listOf(withBackup),
+            ownerEmail = "DimitriWhisenhunt@gmail.com",
+            bindings = emptyList()
+        )
+        assertEquals(withBackup.accountId, restoredByEmail.accountId)
+        assertEquals(com.example.data.model.SuiteRole.PLAYER, restoredByEmail.role)
+        assertEquals(2, restoredByEmail.linkedDiscords.size)
+
+        // Mark lost access on Main Discord and link replacement Discord
+        val recovered = auth.markLostAccessAndLinkNewDiscord(
+            account = restoredByEmail,
+            lostDiscordId = "111000111",
+            newDiscordId = "333000333",
+            newDiscordHandle = "AriaRecovered#0003",
+            newLabel = "Recovered Main"
+        )
+        assertEquals(withBackup.accountId, recovered.accountId)
+        assertEquals(com.example.data.model.SuiteRole.PLAYER, recovered.role)
+        assertEquals("333000333", recovered.activePrimaryDiscord()?.discordUserId)
+
+        // Old LOST_ACCESS Discord is blocked from login while new replacement Discord restores the account
+        val blockedRes = auth.resolveDiscordLogin("111000111", listOf(recovered))
+        assertTrue(blockedRes is com.example.data.auth.DiscordLoginResolution.BlockedConnection)
+
+        val matchedRes = auth.resolveDiscordLogin("333000333", listOf(recovered))
+        assertTrue(matchedRes is com.example.data.auth.DiscordLoginResolution.MatchedAccount)
+        assertEquals(
+            recovered.accountId,
+            (matchedRes as com.example.data.auth.DiscordLoginResolution.MatchedAccount).account.accountId
+        )
+    }
+
+    @Test
+    fun `viewer player and administrative role guards allow and block the right actions`() {
+        val auth = DiscordLockAuthManager()
+
+        // VIEWER: browse only; blocked from mutations, chat, webhooks, admin actions
+        assertTrue(auth.isActionAllowed(com.example.data.model.SuiteRole.VIEWER, com.example.data.model.SuitePermissionAction.BROWSE_PUBLIC))
+        assertFalse(auth.isActionAllowed(com.example.data.model.SuiteRole.VIEWER, com.example.data.model.SuitePermissionAction.MUTATE_TABLETOP))
+        assertFalse(auth.isActionAllowed(com.example.data.model.SuiteRole.VIEWER, com.example.data.model.SuitePermissionAction.EDIT_VAULT_AND_LORE))
+        assertFalse(auth.isActionAllowed(com.example.data.model.SuiteRole.VIEWER, com.example.data.model.SuitePermissionAction.POST_CHAT))
+        assertFalse(auth.isActionAllowed(com.example.data.model.SuiteRole.VIEWER, com.example.data.model.SuitePermissionAction.SEND_DISCORD_WEBHOOK))
+        assertFalse(auth.isActionAllowed(com.example.data.model.SuiteRole.VIEWER, com.example.data.model.SuitePermissionAction.MANAGE_HUB_APPS))
+        assertFalse(auth.isActionAllowed(com.example.data.model.SuiteRole.VIEWER, com.example.data.model.SuitePermissionAction.ACCESS_STEALTH_AUDITOR))
+
+        // PLAYER: gameplay, vault/lore editing, chat, webhooks, own Discords; blocked from admin/owner tools
+        assertTrue(auth.isActionAllowed(com.example.data.model.SuiteRole.PLAYER, com.example.data.model.SuitePermissionAction.MUTATE_TABLETOP))
+        assertTrue(auth.isActionAllowed(com.example.data.model.SuiteRole.PLAYER, com.example.data.model.SuitePermissionAction.EDIT_VAULT_AND_LORE))
+        assertTrue(auth.isActionAllowed(com.example.data.model.SuiteRole.PLAYER, com.example.data.model.SuitePermissionAction.POST_CHAT))
+        assertTrue(auth.isActionAllowed(com.example.data.model.SuiteRole.PLAYER, com.example.data.model.SuitePermissionAction.SEND_DISCORD_WEBHOOK))
+        assertTrue(auth.isActionAllowed(com.example.data.model.SuiteRole.PLAYER, com.example.data.model.SuitePermissionAction.MANAGE_OWN_DISCORDS))
+        assertFalse(auth.isActionAllowed(com.example.data.model.SuiteRole.PLAYER, com.example.data.model.SuitePermissionAction.MANAGE_HUB_APPS))
+        assertFalse(auth.isActionAllowed(com.example.data.model.SuiteRole.PLAYER, com.example.data.model.SuitePermissionAction.MANAGE_ACCOUNTS_AND_ROLES))
+        assertFalse(auth.isActionAllowed(com.example.data.model.SuiteRole.PLAYER, com.example.data.model.SuitePermissionAction.VIEW_AUDIT_LOGS))
+        assertFalse(auth.isActionAllowed(com.example.data.model.SuiteRole.PLAYER, com.example.data.model.SuitePermissionAction.ACCESS_STEALTH_AUDITOR))
+
+        // ADMINISTRATIVE: all actions allowed
+        for (action in com.example.data.model.SuitePermissionAction.entries) {
+            assertTrue("Expected ADMINISTRATIVE to allow $action", auth.isActionAllowed(com.example.data.model.SuiteRole.ADMINISTRATIVE, action))
+        }
+    }
+
+    @Test
+    fun `stealth hiding strips notebook source auditor for viewer and player roles and shows for administrative`() {
+        val auth = DiscordLockAuthManager()
+        val publicApp = AppEntry(
+            id = "mpv-tcg-card-maker",
+            name = "MPV TCG Card Maker",
+            subtitle = "TCG Tool",
+            description = "Public",
+            type = "TCG_TOOL",
+            platforms = listOf("Android", "Web"),
+            externalUrl = "https://github.com/Summer-Warrior/MPV-TCG-Card-Making-Software-Updated"
+        )
+        val stealthAuditor = AppEntry(
+            id = "mpv-notebook-source-auditor",
+            name = "MPV Notebook Source Auditor",
+            subtitle = "Admin Auditor",
+            description = "Stealth",
+            type = "ADMIN_AUDITOR",
+            platforms = listOf("Android", "Web"),
+            externalUrl = "https://github.com/Summer-Warrior/MPV-Notebook-Source-Auditor",
+            accessTier = "ADMIN_TIER",
+            hiddenFromUnauthorized = true,
+            allowedTiers = listOf("OWNER", "CANON_ARCHITECT_ADMIN", "LORE_REVIEWER_ADMIN", "REPO_TECH_ADMIN")
+        )
+        val all = listOf(publicApp, stealthAuditor)
+
+        assertFalse(auth.filterVisibleApps(all, com.example.data.model.SuiteRole.VIEWER, AccessTier.PUBLIC).any { it.id == "mpv-notebook-source-auditor" })
+        assertFalse(auth.filterVisibleApps(all, com.example.data.model.SuiteRole.PLAYER, AccessTier.GUILD_ROLE).any { it.id == "mpv-notebook-source-auditor" })
+        assertTrue(auth.filterVisibleApps(all, com.example.data.model.SuiteRole.ADMINISTRATIVE, AccessTier.OWNER).any { it.id == "mpv-notebook-source-auditor" })
+        assertTrue(auth.filterVisibleApps(all, com.example.data.model.SuiteRole.ADMINISTRATIVE, AccessTier.CANON_ARCHITECT_ADMIN).any { it.id == "mpv-notebook-source-auditor" })
+    }
+
+    @Test
+    fun `cross-suite handoff uri includes account_id email suite_role and active plus linked discord identifiers`() {
+        val router = AppLaunchRouter(GitHubStoreService())
+        val session = UserAuthSession(
+            isSignedIn = true,
+            accountId = "mpv-1234abcd",
+            displayName = "Kael Voss",
+            discordUserId = "555000111",
+            discordHandle = "KaelMain#0001",
+            email = "kael@astralcitadel.org",
+            suiteRole = com.example.data.model.SuiteRole.PLAYER,
+            resolvedTier = AccessTier.GUILD_ROLE,
+            linkedDiscords = listOf(
+                com.example.data.model.LinkedDiscordConnection("555000111", "KaelMain#0001", "Main", com.example.data.model.DiscordConnectionStatus.ACTIVE, true),
+                com.example.data.model.LinkedDiscordConnection("555000222", "KaelBackup#0002", "Backup", com.example.data.model.DiscordConnectionStatus.ACTIVE, false),
+                com.example.data.model.LinkedDiscordConnection("555000999", "KaelOld#0009", "Old", com.example.data.model.DiscordConnectionStatus.LOST_ACCESS, false)
+            ),
+            sessionNonce = "nonce-suite-42"
+        )
+        val handoff = router.appendSuiteAccountHandoff(
+            baseUri = "nexus-omni-cartridge://open",
+            session = session,
+            includeAuditorExtras = false
+        )
+        assertTrue(handoff.contains("handoff_schema=mpv_suite_account_v1"))
+        assertTrue(handoff.contains("account_id=mpv-1234abcd"))
+        assertTrue(handoff.contains("email=kael%40astralcitadel.org"))
+        assertTrue(handoff.contains("suite_role=PLAYER"))
+        assertTrue(handoff.contains("active_discord_id=555000111"))
+        assertTrue(handoff.contains("active_discord_handle=KaelMain%230001"))
+        assertTrue(handoff.contains("linked_discord_ids=555000111%2C555000222"))
+        assertFalse(handoff.contains("555000999"))
+    }
+
+    @Test
+    fun `protected owner account cannot be demoted deleted or revoked by admins or self`() {
+        val auth = DiscordLockAuthManager()
+        val owner = auth.createSeedOwnerAccount(
+            ownerEmail = "owner@astralcitadel.org",
+            backupOwnerEmail = "backup-owner@recovery.org"
+        )
+        assertTrue(owner.isProtectedOwner)
+        assertEquals(com.example.data.model.SuiteRole.ADMINISTRATIVE, owner.role)
+        assertEquals(AccessTier.OWNER, owner.adminSubTier)
+
+        // Cannot demote Owner to VIEWER or PLAYER (whether by another Admin or self)
+        assertTrue(auth.canModifyAccountRole(owner, com.example.data.model.SuiteRole.VIEWER, owner.primaryEmail, owner.backupOwnerEmail).isFailure)
+        assertTrue(auth.canModifyAccountRole(owner, com.example.data.model.SuiteRole.PLAYER, owner.primaryEmail, owner.backupOwnerEmail).isFailure)
+
+        // Cannot delete Owner account from inside UI
+        assertTrue(auth.canDeleteAccount(owner, owner.primaryEmail, owner.backupOwnerEmail).isFailure)
+
+        // Another Admin cannot revoke the Protected Owner's Discord links
+        assertTrue(auth.canRevokeAccountOrDiscord(owner, actorIsProtectedOwner = false, owner.primaryEmail, owner.backupOwnerEmail).isFailure)
+    }
+
+    @Test
+    fun `backup owner recovery email restores protected owner account with all linked discords intact`() {
+        val auth = DiscordLockAuthManager()
+        val seededOwner = auth.linkDiscordToAccount(
+            account = auth.createSeedOwnerAccount(
+                ownerEmail = "primary-owner@astralcitadel.org",
+                backupOwnerEmail = "backup-owner@recovery.org"
+            ),
+            discordUserId = "900111222",
+            discordHandle = "Founder#0001",
+            label = "Main",
+            makePrimary = true
+        )
+
+        val restoredViaBackup = auth.resolveOrCreateAccountByEmail(
+            email = "BACKUP-OWNER@recovery.org",
+            displayName = "",
+            existingAccounts = listOf(seededOwner),
+            ownerEmail = "primary-owner@astralcitadel.org",
+            backupOwnerEmail = "backup-owner@recovery.org",
+            bindings = emptyList()
+        )
+        assertEquals(seededOwner.accountId, restoredViaBackup.accountId)
+        assertTrue(restoredViaBackup.isProtectedOwner)
+        assertEquals(com.example.data.model.SuiteRole.ADMINISTRATIVE, restoredViaBackup.role)
+        assertEquals(AccessTier.OWNER, restoredViaBackup.adminSubTier)
+        assertEquals("900111222", restoredViaBackup.activePrimaryDiscord()?.discordUserId)
+    }
+
+    @Test
+    fun `developer preview switcher tests viewer and player roles without mutating stored owner role`() {
+        val auth = DiscordLockAuthManager()
+        val owner = auth.createSeedOwnerAccount("owner@astralcitadel.org")
+        val session = auth.buildSessionFromAccount(owner)
+
+        assertEquals(com.example.data.model.SuiteRole.VIEWER, auth.effectiveSuiteRole(session, com.example.data.model.SuiteRole.VIEWER))
+        assertEquals(com.example.data.model.SuiteRole.PLAYER, auth.effectiveSuiteRole(session, com.example.data.model.SuiteRole.PLAYER))
+        assertEquals(com.example.data.model.SuiteRole.ADMINISTRATIVE, auth.effectiveSuiteRole(session, null))
+
+        // Stored Owner session & account remain strictly untouched
+        assertTrue(session.isProtectedOwner)
+        assertEquals(com.example.data.model.SuiteRole.ADMINISTRATIVE, session.suiteRole)
+        assertEquals(com.example.data.model.SuiteRole.ADMINISTRATIVE, owner.role)
+    }
+
+    @Test
+    fun `require verified oauth blocks unverified manual login and allows verified oauth sessions`() {
+        val auth = DiscordLockAuthManager()
+        // Local preview mode (REQUIRE_VERIFIED_OAUTH = false) permits local testing
+        assertTrue(auth.validateAuthMode(requireVerifiedOAuth = false, isVerifiedOAuth = false).isSuccess)
+        // Public launch mode (REQUIRE_VERIFIED_OAUTH = true) blocks unverified manual email typing
+        assertTrue(auth.validateAuthMode(requireVerifiedOAuth = true, isVerifiedOAuth = false).isFailure)
+        // Verified OAuth / Gatekeeper sessions succeed in public launch mode
+        assertTrue(auth.validateAuthMode(requireVerifiedOAuth = true, isVerifiedOAuth = true).isSuccess)
+    }
 }
+

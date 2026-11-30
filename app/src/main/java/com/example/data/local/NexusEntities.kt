@@ -64,6 +64,21 @@ data class AdminRoleBindingEntity(
     val label: String
 )
 
+@Entity(tableName = "suite_accounts")
+data class SuiteAccountEntity(
+    @PrimaryKey val accountId: String,
+    val primaryEmail: String,
+    val backupOwnerEmail: String = "",
+    val displayName: String,
+    val role: String,
+    val adminSubTier: String,
+    val isProtectedOwner: Boolean = false,
+    val linkedDiscordsJson: String,
+    val createdAt: String,
+    val lastLoginAt: String,
+    val updatedAtEpochMs: Long = System.currentTimeMillis()
+)
+
 @Entity(tableName = "login_notifications")
 data class LoginNotificationEntity(
     @PrimaryKey val id: String,
@@ -71,6 +86,7 @@ data class LoginNotificationEntity(
     val discordUserId: String,
     val email: String,
     val resolvedTier: String,
+    val eventType: String = "LOGIN",
     val timestampLabel: String,
     val discordAlertStatus: String,
     val emailAlertStatus: String,

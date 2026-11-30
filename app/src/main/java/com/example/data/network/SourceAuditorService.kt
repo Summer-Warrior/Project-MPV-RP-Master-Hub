@@ -3,7 +3,9 @@ package com.example.data.network
 import android.util.Log
 import com.example.data.model.AuditDiffItem
 import com.example.data.model.SourceAuditReport
+import com.example.data.model.SuiteRole
 import com.example.data.model.UserAuthSession
+import com.example.data.model.VerifiedOAuthIdentity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -308,29 +310,139 @@ class SourceAuditorService(
     }
 
     /**
-     * Dispatches Owner login notifications to Discord Webhook + optional Gatekeeper Email relay
-     * whenever any new Discord account + email connects.
+     * Optional live cloud sync for SuiteAccount (mpv_suite_account_v1) via the configured
+     * Gatekeeper Worker URL (POST /account/sync), falling back gracefully when offline/unset.
+     */
+    suspend fun syncSuiteAccountWithGatekeeper(
+        gatekeeperWorkerUrl: String,
+        accountJson: String,
+        eventType: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val trimmed = gatekeeperWorkerUrl.trim().trimEnd('/')
+        if (trimmed.isBlank()) {
+            return@withContext Result.success("Saved locally (set Gatekeeper Worker URL for cloud sync)")
+        }
+        val endpoint = "$trimmed/account/sync"
+        val validated = networkClient.validateSafeExternalHttpsUrl(endpoint)
+        if (validated.isFailure) {
+            return@withContext Result.failure(validated.exceptionOrNull() ?: IllegalArgumentException("Invalid Worker URL"))
+        }
+        try {
+            val payload = JSONObject().apply {
+                put("eventType", eventType)
+                put("account", JSONObject(accountJson))
+            }
+            val req = Request.Builder()
+                .url(validated.getOrThrow())
+                .post(payload.toString().toRequestBody(jsonMedia))
+                .build()
+            client.newCall(req).execute().use { res ->
+                if (res.isSuccessful) Result.success("Synced to Gatekeeper Worker")
+                else Result.failure(IllegalStateException("Gatekeeper sync HTTP ${res.code}"))
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Gatekeeper account sync unavailable; kept locally", e)
+            Result.failure(IllegalStateException("Offline fallback: ${e.message}"))
+        }
+    }
+
+    /**
+     * Verifies a Google Sign-In / Discord OAuth2 PKCE authorization code or Gatekeeper Worker
+     * signed session token server-side (POST /auth/verify) so REQUIRE_VERIFIED_OAUTH mode never
+     * trusts unverified manual email typing.
+     */
+    suspend fun verifyOAuthTokenWithGatekeeper(
+        gatekeeperWorkerUrl: String,
+        provider: String,
+        tokenOrCode: String,
+        pkceVerifier: String = ""
+    ): Result<VerifiedOAuthIdentity> = withContext(Dispatchers.IO) {
+        val trimmedWorker = gatekeeperWorkerUrl.trim().trimEnd('/')
+        val cleanToken = tokenOrCode.trim()
+        if (cleanToken.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Provide a verified OAuth code or Gatekeeper session token."))
+        }
+        if (trimmedWorker.isBlank()) {
+            return@withContext Result.failure(
+                IllegalStateException("Configure your HTTPS Gatekeeper Worker URL to verify OAuth tokens in Public-Launch mode.")
+            )
+        }
+        val endpoint = "$trimmedWorker/auth/verify"
+        val validated = networkClient.validateSafeExternalHttpsUrl(endpoint)
+        if (validated.isFailure) {
+            return@withContext Result.failure(validated.exceptionOrNull() ?: IllegalArgumentException("Invalid Gatekeeper Worker URL"))
+        }
+        try {
+            val payload = JSONObject().apply {
+                put("provider", provider)
+                put("token", cleanToken)
+                if (pkceVerifier.isNotBlank()) put("codeVerifier", pkceVerifier)
+            }
+            val req = Request.Builder()
+                .url(validated.getOrThrow())
+                .post(payload.toString().toRequestBody(jsonMedia))
+                .build()
+            client.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) {
+                    return@withContext Result.failure(
+                        SecurityException("Gatekeeper verification rejected token (HTTP ${res.code}).")
+                    )
+                }
+                val root = JSONObject(res.body?.string().orEmpty())
+                val verifiedEmail = root.optString("email").trim()
+                if (verifiedEmail.isBlank()) {
+                    return@withContext Result.failure(SecurityException("Gatekeeper response missing verified email claim."))
+                }
+                val roleRaw = root.optString("suiteRole", "")
+                val serverRole = if (roleRaw.isNotBlank()) SuiteRole.fromRaw(roleRaw) else null
+                Result.success(
+                    VerifiedOAuthIdentity(
+                        provider = provider,
+                        email = verifiedEmail,
+                        displayName = root.optString("displayName", verifiedEmail.substringBefore("@")),
+                        discordUserId = root.optString("discordUserId"),
+                        discordHandle = root.optString("discordHandle"),
+                        serverAssignedRole = serverRole,
+                        serverConfirmedOwner = root.optBoolean("isOwner", false)
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Gatekeeper OAuth token verification failed", e)
+            Result.failure(IllegalStateException("OAuth verification failed: ${e.message}"))
+        }
+    }
+
+    /**
+     * Dispatches Owner login / Discord-link / recovery notifications to Discord Webhook +
+     * optional Gatekeeper Email relay with both Email and Discord Snowflake/Handle.
      */
     suspend fun dispatchOwnerLoginAlerts(
         session: UserAuthSession,
         ownerEmail: String,
         discordWebhookUrl: String,
-        gatekeeperWorkerUrl: String
+        gatekeeperWorkerUrl: String,
+        eventType: String = "LOGIN"
     ): Pair<String, String> = withContext(Dispatchers.IO) {
         val discordStatus = if (discordWebhookUrl.isNotBlank()) {
             val res = networkClient.sendDiscordWebhookEmbed(
                 rawWebhookUrl = discordWebhookUrl,
                 username = "Nexus Master Hub Auth Monitor",
                 avatarUrl = session.avatarUrl,
-                title = "New User Login Alert — ${session.resolvedTier.label}",
-                description = "A Discord account connected to Project MPV RP Master Hub.",
-                footerText = "Owner Target: $ownerEmail",
-                colorDecimal = if (session.resolvedTier.isAdminOrOwner) 0xFFB300 else 0x00E5FF,
+                title = "Suite Account Event ($eventType) — ${session.suiteRole.label}",
+                description = "Project MPV suite identity event tracked by Email & Discord.",
+                footerText = "Owner Target: $ownerEmail · Account: ${session.accountId.take(8)}",
+                colorDecimal = when {
+                    session.suiteRole.name == "ADMINISTRATIVE" -> 0xFFB300
+                    session.suiteRole.name == "PLAYER" -> 0x00E5FF
+                    else -> 0xB388FF
+                },
                 fields = listOf(
-                    "Discord Handle" to session.discordHandle.ifBlank { "Unknown" },
-                    "Snowflake ID" to session.discordUserId.ifBlank { "Unlinked" },
+                    "Event" to eventType,
                     "Email" to session.email.ifBlank { "None" },
-                    "Assigned Tier" to session.resolvedTier.name
+                    "Active Discord" to session.discordHandle.ifBlank { "Email-Only" },
+                    "Snowflake ID" to session.discordUserId.ifBlank { "Unlinked" },
+                    "Suite Role" to "${session.suiteRole.name} (${session.resolvedTier.name})"
                 )
             )
             res.fold(onSuccess = { "Delivered to Discord" }, onFailure = { "Discord failed: ${it.message}" })
@@ -344,10 +456,13 @@ class SourceAuditorService(
             try {
                 val payload = JSONObject().apply {
                     put("action", "notify_owner_login")
+                    put("eventType", eventType)
                     put("ownerEmail", ownerEmail)
+                    put("accountId", session.accountId)
                     put("discordHandle", session.discordHandle)
                     put("discordUserId", session.discordUserId)
                     put("userEmail", session.email)
+                    put("suiteRole", session.suiteRole.name)
                     put("resolvedTier", session.resolvedTier.name)
                 }
                 val req = Request.Builder()

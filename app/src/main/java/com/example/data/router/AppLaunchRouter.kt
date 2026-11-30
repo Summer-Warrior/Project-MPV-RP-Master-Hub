@@ -7,6 +7,8 @@ import android.util.Log
 import androidx.browser.customtabs.CustomTabsIntent
 import com.example.data.model.AppEntry
 import com.example.data.model.GitHubReleaseAsset
+import com.example.data.model.SuiteAccount
+import com.example.data.model.SuiteRole
 import com.example.data.model.UserAuthSession
 import com.example.data.network.GitHubStoreService
 
@@ -32,16 +34,14 @@ sealed class AppRouteDecision {
 }
 
 /**
- * Exact 3-Case App Detection, Launch & GitHub Release Download Router.
+ * Exact 3-Case App Detection, Launch & GitHub Release Download Router with
+ * Cross-Suite Shared Account Handoff (mpv_suite_account_v1).
  *
- * - CASE 1: Installed on Android (via PackageManager launch intent or deep-link scheme resolution)
- *           -> launch directly with zero extra prompts. For MPV-Notebook-Source-Auditor, attaches
- *           verified Discord + Email session handoff state (supporting any Drive-enabled email
- *           and direct Notebook access).
- * - CASE 2: Missing on device, and a GitHub Release binary (.apk) exists in /releases/latest
- *           -> show In-App GitHub Release Download Sheet (NEVER routes to Google Play Store).
- * - CASE 3: No native Android binary (or locked upstream / web-only app)
- *           -> skip download sheet and open webUrl / externalUrl via Chrome Custom Tabs.
+ * - Attaches verified suite account handoff parameters (account_id, email, suite_role,
+ *   admin_subtier, active_discord_id, active_discord_handle, linked_discord_ids, session_nonce)
+ *   whenever launching ANY Summer-Warrior satellite app (native deep-link OR web URL).
+ * - Adds drive_any_email=true & notebook_access=direct for MPV-Notebook-Source-Auditor launches.
+ * - Never routes public users to Google Play Store.
  */
 class AppLaunchRouter(
     private val gitHubStoreService: GitHubStoreService
@@ -49,6 +49,7 @@ class AppLaunchRouter(
     companion object {
         private const val TAG = "AppLaunchRouter"
         const val AUDITOR_APP_ID = "mpv-notebook-source-auditor"
+        const val SUMMER_WARRIOR_OWNER = "Summer-Warrior"
     }
 
     fun isInstalledOnDevice(context: Context, app: AppEntry): Boolean {
@@ -63,6 +64,10 @@ class AppLaunchRouter(
             if (resolved != null) return true
         }
         return false
+    }
+
+    fun isSuiteSatelliteApp(app: AppEntry): Boolean {
+        return !app.lockedUpstream && app.repoOwner.equals(SUMMER_WARRIOR_OWNER, ignoreCase = true)
     }
 
     suspend fun resolveRoute(
@@ -80,17 +85,25 @@ class AppLaunchRouter(
             }
         }
 
-        val isAuditorHandoff = app.id == AUDITOR_APP_ID &&
+        val isAuditor = app.id == AUDITOR_APP_ID
+        val includeSuiteHandoff = session.isSignedIn && isSuiteSatelliteApp(app)
+        val includeAuditorExtras = isAuditor &&
             session.isSignedIn &&
-            session.resolvedTier.isAdminOrOwner
+            session.suiteRole == SuiteRole.ADMINISTRATIVE
 
         // CASE 1 — APP DETECTED ON DEVICE
-        val installedIntent = buildInstalledLaunchIntent(context, app, session, isAuditorHandoff)
+        val installedIntent = buildInstalledLaunchIntent(
+            context = context,
+            app = app,
+            session = session,
+            includeSuiteHandoff = includeSuiteHandoff,
+            includeAuditorExtras = includeAuditorExtras
+        )
         if (installedIntent != null) {
             return AppRouteDecision.LaunchInstalled(
                 app = app,
                 intent = installedIntent,
-                sessionHandoffIncluded = isAuditorHandoff
+                sessionHandoffIncluded = includeSuiteHandoff
             )
         }
 
@@ -112,15 +125,19 @@ class AppLaunchRouter(
         if (!baseWebUrl.startsWith("https://")) {
             return AppRouteDecision.RouteError("No installed app, GitHub APK, or HTTPS web portal found for ${app.name}.")
         }
-        val finalWebUrl = if (isAuditorHandoff) {
-            appendAuditorSessionHandoff(baseWebUrl, session)
+        val finalWebUrl = if (includeSuiteHandoff) {
+            appendSuiteAccountHandoff(
+                baseUri = baseWebUrl,
+                session = session,
+                includeAuditorExtras = includeAuditorExtras
+            )
         } else {
             baseWebUrl
         }
         return AppRouteDecision.OpenWebInApp(
             app = app,
             targetUrl = finalWebUrl,
-            sessionHandoffIncluded = isAuditorHandoff
+            sessionHandoffIncluded = includeSuiteHandoff
         )
     }
 
@@ -165,21 +182,21 @@ class AppLaunchRouter(
         context: Context,
         app: AppEntry,
         session: UserAuthSession,
-        includeAuditorHandoff: Boolean
+        includeSuiteHandoff: Boolean,
+        includeAuditorExtras: Boolean
     ): Intent? {
         val pm = context.packageManager
 
-        // Prefer deep-link scheme when handing off verified Discord + Email session state to Auditor
         if (app.deepLinkScheme.isNotBlank()) {
-            val targetUri = if (includeAuditorHandoff) {
-                Uri.parse(appendAuditorSessionHandoff(app.deepLinkScheme, session))
+            val targetUri = if (includeSuiteHandoff) {
+                Uri.parse(appendSuiteAccountHandoff(app.deepLinkScheme, session, includeAuditorExtras))
             } else {
                 Uri.parse(app.deepLinkScheme)
             }
             val deepIntent = Intent(Intent.ACTION_VIEW, targetUri).apply {
                 putExtra("return_scheme", "nexus-master-hub://open")
-                if (includeAuditorHandoff) {
-                    attachAuditorExtras(this, session)
+                if (includeSuiteHandoff) {
+                    attachSuiteExtras(this, session, includeAuditorExtras)
                 }
             }
             if (pm.resolveActivity(deepIntent, 0) != null) {
@@ -191,8 +208,8 @@ class AppLaunchRouter(
             val launchIntent = pm.getLaunchIntentForPackage(app.androidPackageName)
             if (launchIntent != null) {
                 launchIntent.putExtra("return_scheme", "nexus-master-hub://open")
-                if (includeAuditorHandoff) {
-                    attachAuditorExtras(launchIntent, session)
+                if (includeSuiteHandoff) {
+                    attachSuiteExtras(launchIntent, session, includeAuditorExtras)
                 }
                 return launchIntent
             }
@@ -200,36 +217,79 @@ class AppLaunchRouter(
         return null
     }
 
-    private fun attachAuditorExtras(intent: Intent, session: UserAuthSession) {
+    private fun attachSuiteExtras(
+        intent: Intent,
+        session: UserAuthSession,
+        includeAuditorExtras: Boolean
+    ) {
+        val linkedIds = session.activeDiscordIds().joinToString(",")
+        intent.putExtra("handoff_schema", SuiteAccount.SCHEMA_V1)
+        intent.putExtra("schema", SuiteAccount.SCHEMA_V1)
         intent.putExtra("handoff_source", "nexus-master-hub")
-        intent.putExtra("discord_id", session.discordUserId)
-        intent.putExtra("discord_handle", session.discordHandle)
-        intent.putExtra("role_tier", session.resolvedTier.name)
+        intent.putExtra("account_id", session.accountId)
+        intent.putExtra("email", session.email)
         intent.putExtra("verified_email", session.email)
-        intent.putExtra("drive_any_email", true)
-        intent.putExtra("notebook_access", "direct")
+        intent.putExtra("suite_role", session.suiteRole.name)
+        intent.putExtra("admin_subtier", session.resolvedTier.name)
+        intent.putExtra("role_tier", session.resolvedTier.name)
+        intent.putExtra("active_discord_id", session.discordUserId)
+        intent.putExtra("discord_id", session.discordUserId)
+        intent.putExtra("active_discord_handle", session.discordHandle)
+        intent.putExtra("discord_handle", session.discordHandle)
+        intent.putExtra("linked_discord_ids", linkedIds)
         intent.putExtra("session_nonce", session.sessionNonce)
         intent.putExtra("issued_at", session.issuedAtEpochMs)
+        if (includeAuditorExtras) {
+            intent.putExtra("drive_any_email", true)
+            intent.putExtra("notebook_access", "direct")
+        }
     }
 
     /**
-     * Appends verified Discord session state for authorized Owner/Admin launches of
-     * MPV-Notebook-Source-Auditor so it automatically continues sign-in with any
-     * Drive-enabled email address (not Gmail-only) and direct Notebook access.
+     * Standardized mpv_suite_account_v1 cross-suite handoff URI builder used for ANY
+     * Summer-Warrior satellite app launch (native deep-link OR HTTPS web URL).
      */
-    fun appendAuditorSessionHandoff(baseUri: String, session: UserAuthSession): String {
-        return Uri.parse(baseUri).buildUpon()
+    fun appendSuiteAccountHandoff(
+        baseUri: String,
+        session: UserAuthSession,
+        includeAuditorExtras: Boolean = false
+    ): String {
+        val linkedIds = session.activeDiscordIds().joinToString(",")
+        val builder = Uri.parse(baseUri).buildUpon()
+            .appendQueryParameter("handoff_schema", SuiteAccount.SCHEMA_V1)
+            .appendQueryParameter("schema", SuiteAccount.SCHEMA_V1)
             .appendQueryParameter("handoff_source", "nexus-master-hub")
             .appendQueryParameter("return_uri", "nexus-master-hub://open")
-            .appendQueryParameter("discord_id", session.discordUserId)
-            .appendQueryParameter("discord_handle", session.discordHandle)
-            .appendQueryParameter("role_tier", session.resolvedTier.name)
+            .appendQueryParameter("account_id", session.accountId)
+            .appendQueryParameter("email", session.email)
             .appendQueryParameter("verified_email", session.email)
-            .appendQueryParameter("drive_any_email", "true")
-            .appendQueryParameter("notebook_access", "direct")
+            .appendQueryParameter("suite_role", session.suiteRole.name)
+            .appendQueryParameter("admin_subtier", session.resolvedTier.name)
+            .appendQueryParameter("role_tier", session.resolvedTier.name)
+            .appendQueryParameter("active_discord_id", session.discordUserId)
+            .appendQueryParameter("discord_id", session.discordUserId)
+            .appendQueryParameter("active_discord_handle", session.discordHandle)
+            .appendQueryParameter("discord_handle", session.discordHandle)
+            .appendQueryParameter("linked_discord_ids", linkedIds)
             .appendQueryParameter("session_nonce", session.sessionNonce)
             .appendQueryParameter("issued_at", session.issuedAtEpochMs.toString())
-            .build()
-            .toString()
+
+        if (includeAuditorExtras) {
+            builder
+                .appendQueryParameter("drive_any_email", "true")
+                .appendQueryParameter("notebook_access", "direct")
+        }
+        return builder.build().toString()
+    }
+
+    /**
+     * Backwards-compatible helper for MPV-Notebook-Source-Auditor launches.
+     */
+    fun appendAuditorSessionHandoff(baseUri: String, session: UserAuthSession): String {
+        return appendSuiteAccountHandoff(
+            baseUri = baseUri,
+            session = session,
+            includeAuditorExtras = true
+        )
     }
 }
